@@ -4,9 +4,215 @@ An ESP32-POE-ISO emits the modulated IR pulse on GPIO4 and picks the channel wit
 A CD74HC4067 mux routes the pulse to one of 16 outputs; two ULN2803A sink the current of the IR LED on that channel.
 Two receivers capture codes from the original remotes.
 
-The board is driven over the network: a client sends it a pulse train and a channel number over HTTP, and the board replies once transmission is done.
+The board is driven over Ethernet: a client sends it a sequence of IR codes and a channel, and the board composes the pulses, transmits them and replies once transmission is done.
+It also learns: point a remote at the receivers, press a key, and the board reports the decoded code, its carrier and the raw timings.
 
 [![Schematic](schema/schematic.png)](schema/schematic.png)
+
+## Architecture
+
+> Status: this section is the design the firmware is being built towards.
+> Progress, and how each piece will be built, is tracked in [ROADMAP.md](ROADMAP.md).
+
+### Constraints that shape the design
+
+- **One transmitter, sixteen outputs.** There is a single pulse line (GPIO4 → mux SIG): only one channel can emit at a time.
+  Requests for different channels are accepted in parallel but transmitted one frame-group at a time, so the firmware's core is a scheduler, not just a queue.
+- **Never switch channel while SIG is high.** The four select lines are not written at the same instant; switching mid-pulse would leak a few nanoseconds of carrier onto other channels. The scheduler switches only between frames, with the transmitter idle low.
+- **No LED lights up at boot.** Before the firmware drives GPIO4, R0 (10 kΩ) holds SIG low, whatever channel the floating or pulled-up select lines happen to pick; the ULN2803A inputs of the unselected channels float and stay off.
+- **Bare metal, no heap.** Rust on esp-hal with the embassy async executor. Every buffer has a fixed size, so the limits below are hard limits and requests over them are refused up front, never half-executed.
+
+### Hardware resources
+
+| Resource | Use |
+| --- | --- |
+| GPIO4, RMT TX channel (4 memory blocks) | IR pulse with hardware carrier modulation, idle low |
+| GPIO33 / GPIO32 / GPIO16 / GPIO13 | mux select S0 / S1 / S2 / S3 |
+| GPIO5, RMT RX channel (4 memory blocks) | TSOP38238: demodulated envelope (marks and spaces) |
+| GPIO14, PCNT unit | TSMP98000: carrier pulses, to measure the carrier frequency |
+| EMAC (RMII) + LAN8710A PHY | Ethernet; 50 MHz RMII clock out on GPIO17, PHY power on GPIO12, MDC GPIO23, MDIO GPIO18, PHY address 0 |
+| UART0 (USB) | logs and the bench console |
+
+The board is revision N1 with the ESP32-WROOM-32E module ([schematic](datasheet/ESP32-POE-ISO-schema-rev-N1.pdf)).
+GPIO16 is only routed on the WROOM variant: on the WROVER variant it is taken by the PSRAM and the RMII clock moves to GPIO0.
+
+Pull-ups already on the Olimex board, harmless for this use: 2.2 kΩ on GPIO13 and GPIO16 (UEXT I2C), so at reset the mux selects a channel from 12 up, with SIG held low; 10 kΩ on GPIO5 (UEXT SPI CS), in parallel with the TSOP's internal 30 kΩ.
+GPIO14 also reaches the microSD slot through 10 Ω: keep the slot empty.
+
+The PHY must be powered **after** the RMII clock is running: its nRST is only pulled up, so it leaves reset as soon as GPIO12 powers it, and without a clock at that moment it never answers on MDIO.
+
+### Software layout
+
+```
+core/       irdra-core: no_std, no hardware, tested on the host with `cargo test`
+  code        IR code notation: parse and format `protocol:device[.subdevice]:function`
+  signal      Signal model: carrier, intro frame, repeat frame, minimum repeats
+  encode      one encoder per protocol: Code → Signal
+  decode      one decoder per protocol: captured frames → Code
+  capture     frame splitting, repeat detection, carrier estimate
+  sched       scheduling policy: lanes, arbitration, toggle state (pure, time passed in)
+  api         JSON request and response types (serde-json-core)
+firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol knowledge
+  mux         CD74HC4067 select lines
+  tx          RMT transmitter: frames out, carrier, timing between frames
+  rx          RMT receiver + PCNT: frames in, carrier count
+  net         Ethernet bring-up, DHCP, HTTP server
+  console     serial bench console
+```
+
+Everything that can be tested without a chip lives in `core/`; `firmware/` only moves bytes between the peripherals and `core/`.
+`core/` builds on stable Rust for the host and on the `esp` toolchain for the chip.
+
+### Tasks
+
+```
+                ┌──────────────┐  jobs   ┌───────────────┐  frames  ┌────────┐
+ HTTP ─────────►│ http workers │────────►│   scheduler   │─────────►│ RMT TX │──► mux ──► CH0..CH15
+                │  (N sockets) │◄────────│ 16 lanes +    │◄─────────│ GPIO4  │
+                └──────────────┘  done   │ arbiter       │  sent    └────────┘
+                       ▲                 └───────────────┘
+                       │ captures
+                ┌──────┴───────┐         ┌────────┐  ┌──────────┐
+                │   learner    │◄────────│ RMT RX │◄─│ TSOP     │ GPIO5
+                │ decode/group │◄────────│ PCNT   │◄─│ TSMP     │ GPIO14
+                └──────────────┘         └────────┘  └──────────┘
+```
+
+- **net**: runs the embassy-net stack (DHCP by default) and a fixed pool of HTTP worker tasks, one socket each.
+- **http workers**: parse a request into `core::api` types, validate it completely, then hand a job to the scheduler and await its completion signal.
+- **scheduler**: owns the transmitter and the mux; the only task that touches them.
+- **learner**: owns the receivers; turns raw captures into reports and publishes them to the waiting `/learn` requests and `/events` subscribers.
+- **console**: the serial bench console, which calls the same entry points as the HTTP API.
+
+### IR codes
+
+A key is either a **code** or **raw** timings.
+
+A code uses the notation common to IR protocol databases: `protocol:device[.subdevice]:function`, numbers in decimal, for example `nec1:4.251:8` or `rc6:0:12`.
+The protocol names the encoding; device, subdevice and function are its fields.
+Planned protocols, all both encoded and decoded: `nec1`, `nec2`, `necx1`, `necx2`, `rc5`, `rc6`, `sony12`, `sony15`, `sony20`, `panasonic` (Kaseikyo), `jvc`, `rca`, `rca38`.
+
+Raw timings are the fallback for anything else, and the format captures come back in, so a learned key can be replayed verbatim:
+
+```json
+{ "carrierHz": 38000, "intro": [9000, 4500, 560, 560, 560, 1690, "…", 560, 40000], "repeat": [9000, 2250, 560, 96000], "minRepeats": 0 }
+```
+
+Durations are in microseconds, alternating mark and space, starting with a mark and ending with the space that follows the frame.
+
+### Signal model
+
+Every key, code or raw, becomes a `Signal` before transmission:
+
+- `carrier_hz` and duty cycle (default 1/3);
+- `intro`: the frame sent once when the key is pressed;
+- `repeat`: the frame sent while the key is held (a NEC "ditto", or the intro again for protocols that repeat the full frame);
+- `min_repeats`: repeats sent even on a short press, for receivers that need more than one frame (Sony needs three frames in all).
+
+Holding a key for `holdMs` sends the intro, then repeat frames until `holdMs` has elapsed and at least `min_repeats` were sent.
+Toggle-bit protocols (RC5, RC6) keep their toggle **per channel**: it flips at every new key, not between the repeats of the same key, so consecutive presses of the same key are not mistaken for a held key.
+
+### Transmit path and scheduler
+
+Each channel has a **lane**: a FIFO of jobs, where a job is one request's keys and `keyDelayMs`.
+A lane runs one job at a time and its keys in order. Lanes are independent: a slow sequence on one channel never blocks another channel's queue, only shares the transmitter with it.
+
+The **arbiter** owns the transmitter. In a loop it:
+
+1. picks, among the lanes with work, the one whose next key is due first (ties go round-robin);
+2. waits until that key is due, or until new work arrives;
+3. selects the channel on the mux, with SIG idle low;
+4. transmits the whole key (intro plus repeats), keeping the transmitter for the duration, gaps between its frames included, because a receiver expects repeats at the protocol's period;
+5. marks the lane ready again at `end of last mark + trailing gap + keyDelayMs`.
+
+Step 5 is what makes parallel requests cheap: the trailing gap after a key and the `keyDelayMs` before the next one are free time for other channels.
+`keyDelayMs` is therefore a minimum, not an exact delay. A single key costs the transmitter 70–150 ms, so sixteen channels each asking for one key at the same instant finish within two to three seconds.
+
+Within a frame, timing is exact: the RMT peripheral plays the marks and spaces from its own memory, with the carrier generated in hardware.
+Between frames, the arbiter waits on an embassy timer with 1 µs ticks.
+The spaces inside a frame are always far below the RMT's 15-bit limit (32 ms at 1 µs); the trailing gap is not sent to the RMT but waited on by the arbiter.
+
+A key is never cut mid-frame. Cancelling a lane drops its queued jobs and stops the running one after its current key.
+
+### Receive path and learning
+
+The two receivers complement each other:
+
+- **TSOP38238** (GPIO5) outputs the demodulated envelope. The RMT receiver records it at 1 µs resolution, one frame per capture: a capture ends after 15 ms of silence, longer than any space inside a frame and shorter than any gap between frames, and the channel is re-armed for the next frame within that gap.
+  It is tuned to 38 kHz and still works, with reduced range, from about 30 to 56 kHz.
+- **TSMP98000** (GPIO14) outputs one pulse per carrier cycle, 30–60 kHz. A PCNT unit counts the pulses of each frame; the count divided by the total mark time from the envelope gives the carrier frequency.
+  The carrier is what tells apart protocols with identical timings, such as `rca` (58 kHz) and `rca38`.
+
+A key press is the sequence of frames up to 250 ms of silence. The learner then:
+
+1. splits it into the intro frame and the repeats, and tells apart ditto repeats from full-frame repeats;
+2. tries every decoder on the intro frame, with a ±25 % timing tolerance;
+3. reports the decoded code if a decoder matched, and always the raw timings, the carrier, the repeat count and the toggle bit seen.
+
+A capture that overlapped a transmission of the board itself is flagged `duringTx`, because the receiver may have seen the board's own LEDs.
+Codes the board cannot decode still come back raw, so a host can run a full decoder on them.
+
+Building a complete key map is then a host-side loop: subscribe to `/events`, press each key of the remote in turn, record what comes back.
+
+### HTTP API
+
+JSON over HTTP/1.1, no authentication: the board belongs on a trusted network.
+
+| Method and path | Purpose |
+| --- | --- |
+| `POST /channels/{n}/send` | queue a sequence on channel `n` and reply when it has been transmitted |
+| `POST /channels/{n}/cancel` | drop the lane's queued jobs and stop the running one after its current key |
+| `POST /learn?timeoutMs=10000` | reply with the next key press seen by the receivers |
+| `GET /events` | server-sent events: one `capture` event per key press, for learning sessions |
+| `GET /status` | firmware version, uptime, link, per-lane queue depth, counters |
+
+A send request:
+
+```json
+{
+  "id": "optional, echoed back and logged",
+  "keys": [
+    { "code": "nec1:4.251:8" },
+    { "code": "nec1:4.251:9", "holdMs": 800 },
+    { "raw": { "carrierHz": 38000, "intro": [9000, 4500, "…"] } }
+  ],
+  "keyDelayMs": 250
+}
+```
+
+Replies:
+
+- `200 {"id", "ok": true, "waitMs", "durationMs"}`: transmitted. `waitMs` is the time spent waiting for the transmitter, `durationMs` the time from the first frame to the end of the last.
+- `400`: malformed or invalid request (unknown protocol, field out of range, raw frame too long). Nothing was queued.
+- `503`: the lane, the raw pool or the socket pool is full. Nothing was queued; retry later.
+- `200 {"ok": false, "error": "cancelled"}`: the job was cancelled before it completed.
+
+A capture, as returned by `/learn` and `/events`:
+
+```json
+{ "code": "nec1:4.251:8", "carrierHz": 37950, "repeats": 3, "repeatKind": "ditto", "toggle": null,
+  "duringTx": false, "raw": { "carrierHz": 37950, "intro": ["…"], "repeat": ["…"] } }
+```
+
+`code` is `null` when no decoder matched.
+
+### Limits
+
+Initial sizes, to be tuned once memory use is measured:
+
+| Limit | Value |
+| --- | --- |
+| keys per request | 32 |
+| jobs queued per lane | 4 |
+| durations per raw frame | 512 (the RMT memory of a channel) |
+| raw frames held at once, all lanes | 32 |
+| concurrent HTTP connections | 20 (16 waiting senders, plus status, learning and events) |
+| longest mark in a raw frame | 20 ms, to keep the LEDs out of continuous drive |
+
+### Testing
+
+- `core/` runs on the host: reference vectors for every encoder, encode → decode round trips for every protocol and field value, decoding with random timing jitter, and the scheduling policy driven by a simulated clock.
+- On the bench, with one channel's LED pointed at the receivers, a loopback check sends each protocol and compares the decoded capture with what was sent.
 
 ## Firmware
 

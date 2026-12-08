@@ -1,4 +1,4 @@
-# Generates schematic.html and schematic.png next to this script: python3 docs/gen_schema.py
+# Generates schematic.html and schematic.png next to this script: python3 schema/gen.py
 # The PNG is rendered in dark mode with a headless Chromium (chromium or google-chrome on PATH).
 import html, math, shutil, subprocess
 from pathlib import Path
@@ -167,6 +167,11 @@ for i, (n1, n2) in enumerate(zip(EXT1, EXT2), 1):
         sq = i == 1
         a(f'<rect x="{x-5}" y="{y-5}" width="10" height="10" rx="{0 if sq else 5}" class="opin{"" if n in USED else " off"}"/>')
         txt(lx, y + 4, n, 'ict' if n in USED else 'ictoff', anc)
+# what the Olimex board already does with the header pins left free (ESP32-POE-ISO rev N1, WROOM)
+for i, note in ((4, 'reset'), (5, 'boot strap'), (6, 'USB console TX'), (7, 'strap, SD DAT0'), (8, 'USB console RX')):
+    txt(E1 - 18, R(i) + 4, note, 'pn', 'end')
+for i, note in ((1, 'power sense'), (2, 'input only'), (3, 'battery'), (4, 'button BUT1')):
+    txt(E2 + 18, R(i) + 4, note, 'pn')
 a('<rect x="143" y="586" width="15" height="28" rx="2" class="usb"/>'); txt(166, 604, 'USB', 'bt')
 a('<rect x="190" y="620" width="100" height="80" rx="3" class="olr"/>')
 txt(240, 652, 'RJ45', 'modt', 'middle'); txt(240, 670, 'Ethernet + PoE', 'mods', 'middle')
@@ -225,6 +230,7 @@ resistor(270, RAIL, 270, 960, '100'); pill(270, 968, '+3.3V', 'v3', 'c'); txt(25
 a(f'<line x1="345" y1="{RAIL}" x2="345" y2="972" class="lead"/>'); ecap_v(345, 918, 952, False); pill(345, 972, 'GND', 'gnd', 'c')
 txt(363, 934, 'C1 4.7 µF', 'lbl')
 txt(BX0, 1028, 'U5, U6: IR receivers, to learn codes from the original remotes', 'cs')
+txt(BX0, 1046, 'Ethernet (RMII, LAN8710A) uses GPIO12, 17, 18, 19, 21, 22, 23, 25, 26, 27: none is on EXT1 / EXT2. GPIO15: SD CMD and boot strap.', 'cs')
 # legend
 LEGEND = [('v5', '+5V'), ('v3', '+3.3V'), ('gnd', 'GND'), ('sig', 'IR pulse, GPIO4 → SIG'), ('sel', 'channel select, S0–S3'),
           ('ch', 'mux outputs, C0–C15'), ('out', 'LED −, ULN outputs'), ('rx', 'receiver outputs')]
@@ -265,6 +271,7 @@ svg .modt{fill:#26292b;font:600 10.5px var(--mono)} svg .mods{fill:#3d4346;font:
 .term{fill:#2f7d4f;stroke:#1a4a2e} .screw{fill:#c9ccce;stroke:#6b7377} .slot{stroke:#6b7377;stroke-width:1.6}
 svg .ct{font:600 13px var(--sans)} svg .cs{font:11.5px var(--sans);fill:var(--muted)}
 svg .chl{font:500 10.5px var(--mono);fill:var(--muted)}
+svg .pn{font:italic 10.5px var(--sans);fill:var(--muted)}
 svg .leg{font:13.5px var(--sans)}
 svg .lbl{font:500 12px var(--sans);paint-order:stroke;stroke:var(--board);stroke-width:4px;stroke-linejoin:round}
 '''

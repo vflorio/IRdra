@@ -1,0 +1,124 @@
+# Roadmap
+
+What is left to build, in order, and how. The target design is described in [README.md](README.md#architecture).
+Each phase ends with something that runs and is checked on the board; a phase is done when its exit check passes.
+
+Legend: `[ ]` to do, `[~]` in progress, `[x]` done.
+
+## Phase 0 — Repository layout
+
+- [ ] Create `core/` (crate `irdra-core`), `no_std`, edition 2024, with its own `rust-toolchain.toml` on stable so `cargo test` runs on the host.
+  - How: `core/` is not in a workspace with `firmware/`, because `firmware/.cargo/config.toml` forces the Xtensa target and `build-std`; the firmware depends on it with `irdra-core = { path = "../core" }`.
+  - Dependencies kept to `heapless`, `serde` (no default features) and `serde-json-core`.
+- [ ] Move `Channel` from `firmware/src/lib.rs` to `core/` (it has no hardware in it); `Mux` stays in the firmware.
+- [ ] Add a `check.sh` at the root: `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` in `core/`, `cargo build --release` and clippy in `firmware/`.
+
+Exit check: `./check.sh` passes; the firmware still flashes and selects channels as today.
+
+## Phase 1 — Ethernet and the async runtime
+
+The biggest risk: everything else depends on the network, and the esp-hal Ethernet driver is still behind the `unstable` feature.
+
+- [ ] Move the firmware to the embassy executor through `esp-rtos`, with `embassy-time` at 1 MHz ticks.
+- [x] PHY probe (`src/bin/phy_probe.rs`, `./flash.sh -b phy-probe -m`): the esp-hal 1.2 EMAC driver with `ApllClock` on GPIO17 finds the PHY at address 0, ID `0007:c0f1` (LAN8710A, revision 1), straps MODE 111 (all capable, auto-negotiation).
+  - Found on the way: the PHY must be powered (GPIO12) only after the clock is running, because its nRST has no capacitor. The probe does it from its `Phy::init`, which runs inside `Ethernet::new` after the clock is configured; the real firmware does the same.
+- [x] Link up at 100 Mbit/s full duplex and frames received from the network, with the IR circuit wired as in the schematic.
+- [ ] Bring up embassy-net on top of the async driver (`Ethernet::into_async`), reusing the probe's power-sequencing `Phy` wrapper around `GenericPhy`.
+  - Fallback if the esp-hal driver misbehaves under load: the `esp-emac` or `ph-esp32-mac` crates, both bare metal with embassy-net support.
+- [ ] DHCP, with the hostname `irdra-XXXXXX` from the last three bytes of the MAC; log the address on the console.
+- [ ] Minimal HTTP server: a fixed pool of worker tasks, one TCP socket each, a hand-written HTTP/1.1 parser (request line, `Content-Length`, no chunked bodies), `GET /status` returning version, uptime and link state.
+  - How: `picoserve` is the alternative if it fits the pool-of-sockets model and builds on Xtensa; decide after a short try, and prefer the hand-written parser if it adds more than it saves.
+- [ ] Watch the link: log link down and up, keep the stack running across a cable unplug.
+
+Exit check: `curl http://irdra-XXXXXX.local/status` (or by IP) answers; unplugging and replugging the cable, it answers again within a few seconds; 20 parallel `curl` requests are all served.
+
+## Phase 2 — Codes and signals in `core/`
+
+- [ ] `code`: parse and format `protocol:device[.subdevice]:function`; which protocols take a subdevice and what it defaults to when omitted (`nec1` without subdevice means `~device`).
+- [ ] `signal`: `Signal { carrier_hz, duty, intro, repeat, min_repeats }`, frames as `heapless::Vec<u16, 512>` of marks and spaces starting and ending with a mark, plus the trailing gap in microseconds as a separate `u32`, because some gaps exceed 65 ms.
+  - How: frame timing is given either as a fixed gap after the last mark or as a fixed period from the start of the frame (the `^108m` of NEC); both are turned into the trailing gap when the frame is built.
+- [ ] Encoders, with the field layout and timings in a doc comment on each, written in IRP notation:
+  - [ ] `nec1`, `nec2` (repeats the full frame instead of the ditto), `necx1`, `necx2` (8-unit lead-in);
+  - [ ] `rc5`, `rc6` mode 0, with the toggle passed in by the caller;
+  - [ ] `sony12`, `sony15`, `sony20` (three frames at a 45 ms period: `min_repeats = 2`);
+  - [ ] `panasonic` (Kaseikyo with OEM bytes 2 and 32, XOR check byte);
+  - [ ] `jvc`, `rca` (58 kHz), `rca38` (38.7 kHz).
+- [ ] Tests: reference vectors for every protocol from known-good transmitters (the existing vectors for nec1, necx2, rc6, sony, panasonic and rca are ported as they are), total frame length for the period-based protocols, refusal of malformed codes and out-of-range fields.
+- [ ] Raw keys: `Signal` from `{carrierHz, intro, repeat?, minRepeats?}`, validated (even length, every duration non-zero, no mark over 20 ms, carrier 20–100 kHz, at most 512 durations).
+
+Exit check: `cargo test` in `core/` passes, with every protocol covered.
+
+## Phase 3 — Transmitting one key
+
+- [ ] `tx`: RMT TX channel on GPIO4, 4 memory blocks (512 durations), 1 µs ticks, idle level low, carrier modulation on with high and low counts computed from `carrier_hz`, duty and the RMT source clock.
+  - How: one frame per RMT transmission (`await` its completion), the trailing gap waited on with an embassy `Timer`. Frames over 512 durations are already refused by validation, so no refill or wrap mode is needed.
+- [ ] Check on the scope or logic analyser: carrier frequency and duty for 36, 38, 40 and 56 kHz; NEC lead-in 9 ms / 4.5 ms; total NEC frame period 108 ms with dittos; Sony three frames at 45 ms.
+- [ ] `POST /channels/{n}/send` with a single key and no queue yet (busy → `503`), and the console command `send <channel> <code> [holdMs]`.
+- [ ] Verify that a held key (`holdMs: 2000`) is seen as held, not as repeated presses, by a real receiver of each protocol family.
+
+Exit check: a real device on a channel reacts to a key of each protocol, short and held.
+
+## Phase 4 — Capturing
+
+- [ ] `rx`: RMT RX channel on GPIO5 (inverted: the TSOP output is active low), 4 memory blocks, 1 µs ticks, glitch filter at the maximum (~3 µs), idle threshold 15 ms so that each frame is one capture; re-arm immediately after each frame.
+- [ ] PCNT unit on GPIO14 counting the TSMP98000 carrier pulses; read and clear it at the end of each frame; `carrier = pulses / total mark time`.
+  - How to validate: transmit known carriers (36, 38, 40, 56, 58 kHz) from one of the board's own channels at the receivers and compare. If the estimate is off by more than about 2 %, because the TSOP envelope is stretched or shortened by tens of microseconds per mark, switch to measuring the period directly: a second RMT RX channel on GPIO14 at 80 MHz resolution with one memory block records the first few dozen carrier cycles of the frame (the TX and TSOP channels then get 3 and 4 blocks).
+- [ ] `capture` in `core/`: group frames into a key press (ends after 250 ms of silence); split intro and repeats; recognise a ditto (a short frame that differs from the intro) versus full-frame repeats.
+- [ ] `POST /learn` returning the raw capture, and the console command `learn`.
+- [ ] Flag captures overlapping a transmission of the board (`duringTx`): the transmitter publishes a "busy until" timestamp that the learner compares with the capture times.
+
+Exit check: a key pressed on a remote comes back with intro, repeats and a carrier within 2 % of the real one; replaying the capture as a raw key works on the device.
+
+## Phase 5 — Decoding and the learning workflow
+
+This is what makes the board useful for completing key maps, so it comes before the parallel scheduler.
+
+- [ ] Decoders in `core/decode`, one per encoder, with a ±25 % timing tolerance:
+  - How: measure the protocol's unit from the lead-in or from the shortest durations, then classify each mark and space as a multiple of it; biphase protocols (RC5, RC6) are decoded on the half-bit grid.
+  - Disambiguation that timings alone cannot do: carrier (`rca` against `rca38`), lead-in length (`nec1` against `necx2`), repeat kind (`nec1` dittos against `nec2` full frames), bit count (Sony 12, 15 and 20).
+  - Report the toggle bit for RC5 and RC6.
+- [ ] Property tests: for every protocol and a spread of field values, `decode(encode(code))` gives `code` back, also with each duration randomly stretched or shortened by up to 20 %.
+- [ ] `GET /events` (server-sent events), one `capture` event per key press, several subscribers at once.
+- [ ] Bench loopback check: a console command and a host script that send each protocol on one channel, with its LED pointed at the receivers, and compare the decoded capture with what was sent.
+- [ ] Host tool `tools/learn.py` (Python, standard library only):
+  - takes a list of key names, asks to press each in turn, listens on `/events`;
+  - asks for every key twice and accepts it only if both presses decode to the same code (or, for raw ones, match within tolerance);
+  - warns when a key decodes to the same code as an earlier one, or uses a protocol or device different from the rest of the remote;
+  - writes a JSON map `{ "name", "protocol", "codes": { "KEY": "code" or { "raw": … } } }` and can resume an interrupted session;
+  - optionally replays each learned key on a channel and asks whether the device reacted.
+
+Exit check: a full remote is learned with `tools/learn.py`, and every key of the resulting map, replayed through `/send`, works on the device.
+
+## Phase 6 — Parallel channels
+
+- [ ] `sched` in `core/`, pure: 16 lanes, each a bounded FIFO of jobs; a `next(now) -> Decision` function returning which lane transmits next, or how long to wait; per-lane toggle state; completion and cancel bookkeeping.
+  - How: the firmware task calls it in a loop, performs the decision with `tx` and `mux`, then reports back the frame end times. All the policy is tested on the host with a simulated clock.
+- [ ] Policy tests: earliest due key first, ties round-robin; a key holds the transmitter for all its frames; the trailing gap and `keyDelayMs` are given to other lanes; no lane starves when every other lane keeps sending; cancel never cuts a key.
+- [ ] Raw pool: 32 frame slots shared by all lanes, allocated when a request is accepted and freed when its key has been sent; a request that does not fit gets `503` before anything is queued.
+- [ ] Firmware: the arbiter task, the job completion signal back to the HTTP workers, `POST /channels/{n}/cancel`, per-lane queue depth in `/status`.
+- [ ] Load check on the bench: 16 concurrent sequences of 10 keys, each on its own channel, all complete; every frame on the scope is intact; per-key timing within each lane matches its `keyDelayMs` or more.
+
+Exit check: the load check passes, and a single sequence sent alone is timed exactly as in phase 3.
+
+## Phase 7 — Hardening
+
+- [ ] Hardware watchdog (RWDT) fed by the arbiter loop; a panic or a stuck task reboots the board.
+- [ ] HTTP timeouts: a connection that sends nothing for 5 s is closed; a request body larger than the buffer gets `413`.
+- [ ] Counters in `/status`: frames sent per channel, captures, decode failures, refused requests, link drops, last reset reason.
+- [ ] Network configuration stored in flash (`esp-storage`): static address or DHCP, hostname; set from the console.
+- [ ] mDNS announcement of `irdra-XXXXXX.local` and an `_irdra._tcp` service, so hosts find boards without a DHCP reservation.
+- [ ] Version from `git describe` embedded at build time and reported by `/status` and the console banner.
+
+## Later
+
+- [ ] Fill the silence between the repeats of a held key with frames of other channels when they fit entirely in the gap.
+- [ ] Firmware update over Ethernet (OTA), with rollback to the previous image.
+- [ ] More protocols, as remotes that need them show up (`samsung36`, `sharp`, `denon`, `rc6` mode 6A, `mitsubishi`).
+- [ ] Per-channel carrier duty, if some receivers turn out to be picky.
+
+## Open questions
+
+- Whether the esp-hal Ethernet driver works with the LAN8710A as it is (phase 1 answers it).
+- Whether the PCNT carrier estimate is accurate enough, or the second RMT channel on GPIO14 is needed (phase 4).
+- Whether the TSOP38238 reaches far enough on 56–58 kHz remotes; if not, the envelope can be rebuilt from the TSMP98000 carrier pulses instead (merge pulses closer than two carrier periods), at the cost of the second RMT channel above.
+- Whether 20 concurrent sockets fit in RAM next to the RMT and raw pools, or the limits in the README have to shrink.
