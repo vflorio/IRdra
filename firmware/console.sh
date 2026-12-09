@@ -5,7 +5,7 @@
 #   ./console.sh [-p PORT]                       interactive monitor (resets the board; Ctrl+C to quit)
 #   ./console.sh [-p PORT] [-d SECONDS] CMD...   send each command, print the reply, then exit
 #
-#   -p PORT      serial port, e.g. /dev/ttyUSB0 (default: the only /dev/ttyUSB* or /dev/ttyACM*)
+#   -p PORT      serial port, e.g. /dev/ttyUSB0 or /dev/cu.usbserial-1410 (default: the only one found)
 #   -d SECONDS   pause after each command, e.g. to measure S0-S3 with a multimeter
 #
 # Examples:
@@ -29,7 +29,8 @@ shift $((OPTIND - 1))
 
 if [[ -z $port ]]; then
   shopt -s nullglob
-  ports=(/dev/ttyUSB* /dev/ttyACM*)
+  # Linux, then macOS (the CH340 of the board shows up as cu.usbserial-* or cu.wchusbserial*)
+  ports=(/dev/ttyUSB* /dev/ttyACM* /dev/cu.usbserial-* /dev/cu.wchusbserial*)
   shopt -u nullglob
   case ${#ports[@]} in
     0) echo "no serial port found: is the board plugged in?" >&2; exit 1 ;;
@@ -48,7 +49,9 @@ if [[ $# -eq 0 ]]; then
 fi
 
 # Batch: raw 115200 8N1, and leave DTR/RTS alone on close so the board is not reset.
-stty -F "$port" 115200 raw -echo -hupcl
+# GNU stty names the device with -F, BSD (macOS) stty with -f.
+if [[ $(uname) == Darwin ]]; then stty_dev=-f; else stty_dev=-F; fi
+stty "$stty_dev" "$port" 115200 raw -echo -hupcl
 exec 3<>"$port"
 trap 'exec 3>&-' EXIT
 

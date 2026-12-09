@@ -5,6 +5,31 @@ Each phase ends with something that runs and is checked on the board; a phase is
 
 Legend: `[ ]` to do, `[~]` in progress, `[x]` done.
 
+## Board checks to run
+
+The exit checks of the phases written without the board at hand, gathered so they can be run in one session.
+Run from `firmware/`; `<IP>` is the address in the `network up` line of the boot log.
+
+Phase 0, the firmware still selects channels:
+
+- [ ] `./flash.sh -m` builds, flashes and opens the monitor; the log shows `IRdra 0.1.0, irdra-xxxxxx (aa:bb:…)` and `selected CH0`.
+- [ ] Typing `5` and Enter in the monitor logs `selected CH5 (S3..S0 = 0101)`; `16` and `abc` are refused with a message and change nothing.
+- [ ] `./console.sh -d 2 $(seq 0 15)` steps through all channels; S0–S3 on the multimeter match the binary value of each.
+
+Phase 1, network:
+
+- [ ] Boot log, in order: `PHY ready at MDIO address 0`, `link up, 100 Mbit/s full duplex`, `network up: <IP>/<prefix> via <gateway>`.
+- [ ] The MAC printed at boot is the one on the sticker (or in `esptool read_mac`) plus 3 in its last byte, the hostname `irdra-xxxxxx` is its last three bytes, and both show up in the router's DHCP lease list.
+- [ ] `curl -i http://<IP>/status` gives `200` and the JSON of the README; a second call a few seconds later shows `uptimeMs` grown by as much.
+- [ ] `curl -i -X POST http://<IP>/status` gives `405` with `Allow: GET`; `curl -i http://<IP>/nope` gives `404`; both with a JSON `error`.
+- [ ] Unplug the cable: the log shows `link down` once (not repeated). Plug it back in: `link up, …` once, and `/status` answers again within a few seconds.
+- [ ] `seq 20 | xargs -P20 -I{} curl -s -o /dev/null -w '%{http_code}\n' http://<IP>/status | sort | uniq -c` prints `20 200`; repeat it a few times.
+- [ ] `nc <IP> 80` left idle is closed by the board after about 10 s; while it is open, `curl http://<IP>/status` still answers.
+- [ ] With the network up and under the 20-request load, the console still selects channels without delay.
+- [ ] Boot with the cable unplugged: the console works, and plugging the cable in later brings the network up.
+
+When a check fails, copy the log from boot to the failure: the phase notes below say where each piece lives.
+
 ## Phase 0 — Repository layout
 
 - [x] Create `core/` (crate `irdra-core`), `no_std`, edition 2024, with its own `rust-toolchain.toml` on stable so `cargo test` runs on the host.
@@ -15,7 +40,7 @@ Legend: `[ ]` to do, `[~]` in progress, `[x]` done.
 - [x] Add a `check.sh` at the root: `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` in `core/`, `cargo build --release` and clippy in `firmware/`.
 
 Exit check: `./check.sh` passes; the firmware still flashes and selects channels as today.
-Status: `./check.sh` passes; flashing and channel select on the board still to be checked.
+Status: `./check.sh` passes; flashing and channel select on the board still to be checked (see [Board checks to run](#board-checks-to-run)).
 
 ## Phase 1 — Ethernet and the async runtime
 
@@ -42,6 +67,7 @@ The biggest risk: everything else depends on the network, and the esp-hal Ethern
 Static RAM with 20 workers: about 119 KiB of the 192 KiB of DRAM (80 KiB of worker buffers, 18 KiB of Ethernet DMA), leaving about 73 KiB of stack.
 
 Exit check: `curl http://irdra-XXXXXX.local/status` (or by IP) answers; unplugging and replugging the cable, it answers again within a few seconds; 20 parallel `curl` requests are all served.
+Status: `./check.sh` passes; not yet run on the board (see [Board checks to run](#board-checks-to-run)).
 
 ## Phase 2 — Codes and signals in `core/`
 
