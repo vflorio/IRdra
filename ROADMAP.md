@@ -148,9 +148,13 @@ Exit check: a full remote is learned with `tools/learn.py`, and every key of the
 
 ## Phase 6 — Parallel channels
 
-- [ ] `sched` in `core/`, pure: 16 lanes, each a bounded FIFO of jobs; a `next(now) -> Decision` function returning which lane transmits next, or how long to wait; per-lane toggle state; completion and cancel bookkeeping.
+- [x] `sched` in `core/`, pure: 16 lanes, each a bounded FIFO of jobs; a `next(now) -> Decision` function returning which lane transmits next, or how long to wait; per-lane toggle state; completion and cancel bookkeeping.
   - How: the firmware task calls it in a loop, performs the decision with `tx` and `mux`, then reports back the frame end times. All the policy is tested on the host with a simulated clock.
-- [ ] Policy tests: earliest due key first, ties round-robin; a key holds the transmitter for all its frames; the trailing gap and `keyDelayMs` are given to other lanes; no lane starves when every other lane keeps sending; cancel never cuts a key.
+  - Done (`core/src/sched.rs`). `Scheduler<K>` is generic over the key, so the firmware decides what a key holds (a `Code` and `holdMs`, or raw pool slots). `next(now)` answers `Send { lane, key, toggle }`, `Wait { until }`, `Idle`, or `Busy` while a key is in flight; `sent(end, gap)` reports the key done and returns its job when that job is over.
+  - Keys move out of the scheduler when sent, and come back in `Finished.unsent` or `Refused.keys` when cancelled or refused, so raw pool slots can always be released.
+  - A job reports `Sent { wait_us, duration_us }` (the `waitMs` and `durationMs` of the reply) or `Cancelled`. Size: 16 × 4 jobs × 32 keys, about 32 KiB with 16-byte keys. It goes in a static.
+- [x] Policy tests: earliest due key first, ties round-robin; a key holds the transmitter for all its frames; the trailing gap and `keyDelayMs` are given to other lanes; no lane starves when every other lane keeps sending; cancel never cuts a key.
+  - Also: a lone job is timed exactly (key, gap and delay back to back); toggles flip per key and per lane, and carry over to the lane's next job; a cancel between two keys ends the job at once.
 - [ ] Raw pool: 32 frame slots shared by all lanes, allocated when a request is accepted and freed when its key has been sent; a request that does not fit gets `503` before anything is queued.
 - [ ] Firmware: the arbiter task, the job completion signal back to the HTTP workers, `POST /channels/{n}/cancel`, per-lane queue depth in `/status`.
 - [ ] Load check on the bench: 16 concurrent sequences of 10 keys, each on its own channel, all complete; every frame on the scope is intact; per-key timing within each lane matches its `keyDelayMs` or more.

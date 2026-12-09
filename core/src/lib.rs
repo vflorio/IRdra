@@ -16,6 +16,7 @@ pub mod decode;
 pub mod encode;
 pub mod http;
 pub mod net;
+pub mod sched;
 pub mod signal;
 pub mod status;
 mod text;

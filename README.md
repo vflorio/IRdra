@@ -143,7 +143,7 @@ A key is never cut mid-frame. Cancelling a lane drops its queued jobs and stops 
 
 The two receivers complement each other:
 
-- **TSOP38238** (GPIO5) outputs the demodulated envelope. The RMT receiver records it at 1 µs resolution, one frame per capture: a capture ends after 15 ms of silence, longer than any space inside a frame and shorter than any gap between frames, and the channel is re-armed for the next frame within that gap.
+- **TSOP38238** (GPIO5) outputs the demodulated envelope. The RMT receiver records it at 1 µs resolution in bursts that end after 15 ms of silence, and is re-armed at once. A burst is usually one frame; where the gap between frames is shorter (RCA's is 7.4 ms), the learner splits it at every space of 6 ms or more, longer than any space inside a frame of the known protocols.
   It is tuned to 38 kHz and still works, with reduced range, from about 30 to 56 kHz.
 - **TSMP98000** (GPIO14) outputs one pulse per carrier cycle, 30–60 kHz. A PCNT unit counts the pulses of each frame; the count divided by the total mark time from the envelope gives the carrier frequency.
   The carrier is what tells apart protocols with identical timings, such as `rca` (58 kHz) and `rca38`.
