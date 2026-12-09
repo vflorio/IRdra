@@ -99,7 +99,10 @@ Status: done, 62 tests in `core/` pass.
 
 - [ ] `tx`: RMT TX channel on GPIO4, 4 memory blocks (512 durations), 1 µs ticks, idle level low, carrier modulation on with high and low counts computed from `carrier_hz`, duty and the RMT source clock.
   - How: one frame per RMT transmission (`await` its completion), the trailing gap waited on with an embassy `Timer`. Frames over 512 durations are already refused by validation, so no refill or wrap mode is needed.
-- [ ] Check on the scope or logic analyser: carrier frequency and duty for 36, 38, 40 and 56 kHz; NEC lead-in 9 ms / 4.5 ms; total NEC frame period 108 ms with dittos; Sony three frames at 45 ms.
+- [ ] Check the timing: carrier frequency and duty for 36, 38, 40 and 56 kHz; NEC lead-in 9 ms / 4.5 ms; total NEC frame period 108 ms with dittos; Sony three frames at 45 ms.
+  - No oscilloscope needed. In this phase: a phone camera shows the IR LED flashing (most front cameras do not filter IR), and the TV tells whether the key works.
+  - The precise check comes with phase 4: the board's own receivers measure what it sends (the TSOP at 1 µs, the TSMP98000 counting carrier cycles), so the bench loopback of phase 5 is the timing check.
+  - Optional, about 10 €: a USB logic analyser (8 channels, 24 MHz, `fx2lafw` firmware, PulseView) on SIG (GPIO4) shows the carrier and every frame exactly, and is worth having for phase 6.
 - [ ] `POST /channels/{n}/send` with a single key and no queue yet (busy → `503`), and the console command `send <channel> <code> [holdMs]`.
 - [ ] Verify that a held key (`holdMs: 2000`) is seen as held, not as repeated presses, by a real receiver of each protocol family.
 
@@ -120,11 +123,15 @@ Exit check: a key pressed on a remote comes back with intro, repeats and a carri
 
 This is what makes the board useful for completing key maps, so it comes before the parallel scheduler.
 
-- [ ] Decoders in `core/decode`, one per encoder, with a ±25 % timing tolerance:
+- [x] Decoders in `core/decode`, one per encoder, with a ±25 % timing tolerance:
   - How: measure the protocol's unit from the lead-in or from the shortest durations, then classify each mark and space as a multiple of it; biphase protocols (RC5, RC6) are decoded on the half-bit grid.
   - Disambiguation that timings alone cannot do: carrier (`rca` against `rca38`), lead-in length (`nec1` against `necx2`), repeat kind (`nec1` dittos against `nec2` full frames), bit count (Sony 12, 15 and 20).
   - Report the toggle bit for RC5 and RC6.
-- [ ] Property tests: for every protocol and a spread of field values, `decode(encode(code))` gives `code` back, also with each duration randomly stretched or shortened by up to 20 %.
+  - Done (`core/src/decode.rs`). Each frame is measured for two things: the unit (the remote's clock, within ±25 % of nominal) and the receiver's mark excess (marks longer and spaces shorter by the same time, as the TSOP does, up to 200 µs). Both are solved on the lead-in and the short durations, then refined on every duration of up to four units until stable. So the capture of phase 4 does not need to correct the TSOP.
+  - Lead-ins within ±25 %, other durations within 0.45 units of a whole number of units. The NECx1 ditto is too short to measure: it is read on the intro's grid.
+  - A short press gives no repeat frame: it decodes as `nec1` or `necx2`, the common variants; `nec2` and `necx1` need the key held. Without a carrier measurement, RCA decodes as `rca`.
+- [x] Property tests: for every protocol and a spread of field values, `decode(encode(code))` gives `code` back, also with each duration randomly stretched or shortened by up to 20 %.
+  - The 20 % (of the unit) jitter is tested with up to ±5 % of clock error, ±10 % with 10 % jitter, and 80–120 µs of mark excess. Measured on 20 000 frames per case: no failure except RC5 with alternating bits at 20 % jitter, 7 in 20 000, where the noise makes the frame genuinely ambiguous.
 - [ ] `GET /events` (server-sent events), one `capture` event per key press, several subscribers at once.
 - [ ] Bench loopback check: a console command and a host script that send each protocol on one channel, with its LED pointed at the receivers, and compare the decoded capture with what was sent.
 - [ ] Host tool `tools/learn.py` (Python, standard library only):

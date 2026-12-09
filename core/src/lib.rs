@@ -11,6 +11,7 @@ pub mod api;
 pub mod channel;
 pub mod code;
 pub mod console;
+pub mod decode;
 pub mod encode;
 pub mod http;
 pub mod net;
@@ -20,5 +21,6 @@ mod text;
 
 pub use channel::{Channel, InvalidChannel};
 pub use code::{Code, CodeError, Protocol};
+pub use decode::{Decoded, Received, decode};
 pub use encode::{Toggle, encode};
 pub use signal::{Frame, Raw, RawError, Signal};
