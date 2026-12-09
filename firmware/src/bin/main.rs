@@ -37,6 +37,7 @@ use irdra::Mux;
 use irdra::phy::{self, BoardPhy};
 use irdra_core::Channel;
 use irdra_core::api::{self, Served};
+use irdra_core::http::HttpError;
 use irdra_core::console::{Command, Edit, LineEditor, parse_command};
 use irdra_core::net::{Identity, Ipv4Config};
 use irdra_core::status::BoardStatus;
@@ -233,10 +234,17 @@ async fn exchange<'a>(
             return Ok(()); // closed before a complete request
         }
         len += n;
-        match api::serve(&request[..len], request.len(), &board(), response) {
+        let served = match api::serve(&request[..len], request.len(), &board(), response) {
+            // No transmitter until phase 3.
+            Served::Send { .. } | Served::Cancel { .. } => {
+                api::reply_error(HttpError::NotImplemented("transmitter not available yet"), response)
+            }
+            served => served,
+        };
+        match served {
             Served::NeedMore => {}
             Served::Reply(n) => return write_all(socket, &response[..n]).await.map_err(ConnError::Tcp),
-            Served::Abort => return Ok(()),
+            Served::Abort | Served::Send { .. } | Served::Cancel { .. } => return Ok(()),
         }
     }
 }

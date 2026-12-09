@@ -104,6 +104,7 @@ Status: done, 62 tests in `core/` pass.
   - The precise check comes with phase 4: the board's own receivers measure what it sends (the TSOP at 1 µs, the TSMP98000 counting carrier cycles), so the bench loopback of phase 5 is the timing check.
   - Optional, about 10 €: a USB logic analyser (8 channels, 24 MHz, `fx2lafw` firmware, PulseView) on SIG (GPIO4) shows the carrier and every frame exactly, and is worth having for phase 6.
 - [ ] `POST /channels/{n}/send` with a single key and no queue yet (busy → `503`), and the console command `send <channel> <code> [holdMs]`.
+  - Ready in `core/`: the routes (`api::serve` hands back `Served::Send { lane, body }` and `Served::Cancel { lane }`), the request parser (`send::parse_send`), the replies (`reply_sent`, `reply_send_error`, `reply_lane_full`, `reply_cancelled`), `Key::signal` and `Signal::repeats_for(holdMs)`. Until the transmitter exists, the firmware answers both routes with `501`.
 - [ ] Verify that a held key (`holdMs: 2000`) is seen as held, not as repeated presses, by a real receiver of each protocol family.
 
 Exit check: a real device on a channel reacts to a key of each protocol, short and held.
@@ -155,7 +156,10 @@ Exit check: a full remote is learned with `tools/learn.py`, and every key of the
   - A job reports `Sent { wait_us, duration_us }` (the `waitMs` and `durationMs` of the reply) or `Cancelled`. Size: 16 × 4 jobs × 32 keys, about 32 KiB with 16-byte keys. It goes in a static.
 - [x] Policy tests: earliest due key first, ties round-robin; a key holds the transmitter for all its frames; the trailing gap and `keyDelayMs` are given to other lanes; no lane starves when every other lane keeps sending; cancel never cuts a key.
   - Also: a lone job is timed exactly (key, gap and delay back to back); toggles flip per key and per lane, and carry over to the lane's next job; a cancel between two keys ends the job at once.
-- [ ] Raw pool: 32 frame slots shared by all lanes, allocated when a request is accepted and freed when its key has been sent; a request that does not fit gets `503` before anything is queued.
+- [x] Raw pool: 32 frame slots shared by all lanes, allocated when a request is accepted and freed when its key has been sent; a request that does not fit gets `503` before anything is queued.
+  - Done (`core/src/key.rs`, `core/src/send.rs`). The parser validates each raw duration as it reads it, straight into a pool slot, so a 512-duration frame is never held on the stack. It records every slot it takes and gives them all back if the request is refused at any point.
+  - Slots are not `Clone` and are released by value (`Key::release`, `SendJob::release`), so a slot cannot be released twice. The pool is about 33 KiB and goes in a static, behind the same lock as the scheduler.
+  - Not yet decided: the request buffer. Today it is 1 KiB per worker, enough for about 30 code keys but for no raw frame longer than about 150 durations. Raw keys need a larger buffer, perhaps one shared buffer for large requests; to settle with the memory measurements of phase 7.
 - [ ] Firmware: the arbiter task, the job completion signal back to the HTTP workers, `POST /channels/{n}/cancel`, per-lane queue depth in `/status`.
 - [ ] Load check on the bench: 16 concurrent sequences of 10 keys, each on its own channel, all complete; every frame on the scope is intact; per-key timing within each lane matches its `keyDelayMs` or more.
 

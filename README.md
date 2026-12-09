@@ -54,6 +54,8 @@ core/       irdra-core: no_std, no hardware, tested on the host with `cargo test
   decode      one decoder per protocol: captured frames → Code
   capture     frame splitting, repeat detection, carrier estimate
   sched       scheduling policy: lanes, arbitration, toggle state (pure, time passed in)
+  key         queued keys, and the pool holding the frames of raw keys
+  send        the send request, parsed straight into keys and pool frames
   api         routes, JSON request and response types (serde-json-core), `serve`: request bytes → reply
 firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol knowledge
   mux         CD74HC4067 select lines
@@ -185,12 +187,16 @@ A send request:
 }
 ```
 
+Every key has either `code` or `raw`, and an optional `holdMs` (default 0, at most 10 000). `keyDelayMs` defaults to 250 and is at most 10 000; `id` is at most 32 bytes. Unknown fields are refused, so a misspelt `holdMS` does not go unnoticed.
+
 Replies:
 
 - `200 {"id", "ok": true, "waitMs", "durationMs"}`: transmitted. `waitMs` is the time spent waiting for the transmitter, `durationMs` the time from the first frame to the end of the last.
-- `400`: malformed or invalid request (unknown protocol, field out of range, raw frame too long). Nothing was queued.
+- `400`: malformed or invalid request (unknown protocol, field out of range, raw frame too long). Nothing was queued. The error names the key and the duration at fault, as in `keys[2]: raw: intro[4]: mark longer than 20000 us`.
 - `503`: the lane, the raw pool or the socket pool is full. Nothing was queued; retry later.
 - `200 {"ok": false, "error": "cancelled"}`: the job was cancelled before it completed.
+
+`POST /channels/{n}/cancel` replies `200 {"ok": true, "cancelled": n}`, the number of jobs it ended.
 
 A capture, as returned by `/learn` and `/events`:
 

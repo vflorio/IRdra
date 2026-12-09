@@ -20,6 +20,7 @@ pub enum Status {
     HeadersTooLarge,
     InternalError,
     NotImplemented,
+    ServiceUnavailable,
     VersionNotSupported,
 }
 
@@ -34,6 +35,7 @@ impl Status {
             Self::HeadersTooLarge => 431,
             Self::InternalError => 500,
             Self::NotImplemented => 501,
+            Self::ServiceUnavailable => 503,
             Self::VersionNotSupported => 505,
         }
     }
@@ -48,6 +50,7 @@ impl Status {
             Self::HeadersTooLarge => "Request Header Fields Too Large",
             Self::InternalError => "Internal Server Error",
             Self::NotImplemented => "Not Implemented",
+            Self::ServiceUnavailable => "Service Unavailable",
             Self::VersionNotSupported => "HTTP Version Not Supported",
         }
     }

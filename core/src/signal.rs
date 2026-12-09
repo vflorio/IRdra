@@ -88,6 +88,19 @@ impl Signal {
         Self { carrier_hz, duty_percent: DUTY_DEFAULT_PERCENT, intro, repeat: Some(repeat), min_repeats }
     }
 
+    /// A raw key whose frames were validated as they were filled in.
+    pub(crate) fn raw(carrier_hz: u32, intro: Frame, repeat: Option<Frame>, min_repeats: u8) -> Self {
+        Self { carrier_hz, duty_percent: DUTY_DEFAULT_PERCENT, intro, repeat, min_repeats }
+    }
+
+    /// Repeat frames to send for a key held `hold_us`: at least `min_repeats`, and enough that
+    /// the last frame starts before the hold is over. A key without a repeat frame sends none.
+    pub fn repeats_for(&self, hold_us: u32) -> u32 {
+        let Some(repeat) = &self.repeat else { return 0 };
+        let held = hold_us.saturating_sub(self.intro.length_us());
+        u32::from(self.min_repeats).max(held.div_ceil(repeat.length_us().max(1)))
+    }
+
     /// Validates a raw key and turns it into a signal.
     pub fn from_raw(raw: &Raw<'_>) -> Result<Self, RawError> {
         let carrier_hz = (CARRIER_MIN_HZ..=CARRIER_MAX_HZ)
@@ -167,31 +180,69 @@ impl fmt::Display for RawError {
 
 /// Validates one raw frame: the last duration is the gap, the others alternate mark and space.
 fn raw_frame(part: Part, durations: &[u32]) -> Result<Frame, RawError> {
-    let (&gap_us, body) = match durations.split_last() {
-        Some(split) if durations.len().is_multiple_of(2) => split,
-        _ => return Err(RawError::NotMarkSpacePairs(part)),
-    };
-    if durations.len() > FRAME_MAX {
-        return Err(RawError::TooLong(part));
+    let mut frame = Frame::EMPTY;
+    let mut filler = frame.raw_filler(part);
+    durations.iter().try_for_each(|&us| filler.push(us))?;
+    filler.finish()?;
+    Ok(frame)
+}
+
+impl Frame {
+    /// No durations, no gap: a placeholder, not a valid frame.
+    pub(crate) const EMPTY: Self = Self { durations: Durations::new(), gap_us: 0 };
+
+    /// Clears the frame, to fill it again from raw durations, one at a time.
+    pub(crate) fn raw_filler(&mut self, part: Part) -> RawFiller<'_> {
+        self.durations.clear();
+        self.gap_us = 0;
+        RawFiller { frame: self, part, pending: None }
     }
-    let checked = |(index, &us): (usize, &u32)| {
-        let (limit, too_long) = if index % 2 == 0 {
-            (MARK_MAX_US, RawError::MarkTooLong { part, index })
-        } else {
-            (SPACE_MAX_US, RawError::SpaceTooLong { part, index })
-        };
-        match us {
-            0 => Err(RawError::ZeroDuration { part, index }),
-            // The limits are below u16::MAX: the conversion cannot fail once they hold.
-            us if us <= limit => u16::try_from(us).map_err(|_| too_long),
-            _ => Err(too_long),
+}
+
+/// Fills a frame from raw durations as they come (a JSON array being parsed), validating each:
+/// every value but the last is a mark or a space, and the last is the gap, so each value is held
+/// back until the next one arrives.
+pub(crate) struct RawFiller<'a> {
+    frame: &'a mut Frame,
+    part: Part,
+    pending: Option<u32>,
+}
+
+impl RawFiller<'_> {
+    pub fn push(&mut self, us: u32) -> Result<(), RawError> {
+        if let Some(previous) = self.pending.replace(us) {
+            let (part, index) = (self.part, self.frame.durations.len());
+            // The gap is the last of at most FRAME_MAX durations.
+            if index + 1 >= FRAME_MAX {
+                return Err(RawError::TooLong(part));
+            }
+            let (limit, too_long) = if index % 2 == 0 {
+                (MARK_MAX_US, RawError::MarkTooLong { part, index })
+            } else {
+                (SPACE_MAX_US, RawError::SpaceTooLong { part, index })
+            };
+            let duration = match previous {
+                0 => Err(RawError::ZeroDuration { part, index }),
+                // The limits are below u16::MAX: the conversion cannot fail once they hold.
+                us if us <= limit => u16::try_from(us).map_err(|_| too_long),
+                _ => Err(too_long),
+            }?;
+            self.frame.durations.push(duration).map_err(|_| RawError::TooLong(part))?;
         }
-    };
-    let durations = body.iter().enumerate().map(checked).collect::<Result<Durations, _>>()?;
-    if gap_us == 0 {
-        return Err(RawError::ZeroDuration { part, index: body.len() });
+        Ok(())
     }
-    Ok(Frame { durations, gap_us })
+
+    /// Takes the last value as the gap.
+    pub fn finish(self) -> Result<(), RawError> {
+        let part = self.part;
+        let gap_us = self.pending.filter(|_| self.frame.durations.len() % 2 == 1);
+        let gap_us = gap_us.ok_or(RawError::NotMarkSpacePairs(part))?;
+        if gap_us == 0 {
+            return Err(RawError::ZeroDuration { part, index: self.frame.durations.len() });
+        }
+        self.frame.gap_us = gap_us;
+        Ok(())
+    }
 }
 
 /// An encoder bug: the frame does not fit the limits of a [`Frame`].
