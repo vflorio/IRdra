@@ -71,19 +71,29 @@ Status: `./check.sh` passes; not yet run on the board (see [Board checks to run]
 
 ## Phase 2 — Codes and signals in `core/`
 
-- [ ] `code`: parse and format `protocol:device[.subdevice]:function`; which protocols take a subdevice and what it defaults to when omitted (`nec1` without subdevice means `~device`).
-- [ ] `signal`: `Signal { carrier_hz, duty, intro, repeat, min_repeats }`, frames as `heapless::Vec<u16, 512>` of marks and spaces starting and ending with a mark, plus the trailing gap in microseconds as a separate `u32`, because some gaps exceed 65 ms.
+- [x] `code`: parse and format `protocol:device[.subdevice]:function`; which protocols take a subdevice and what it defaults to when omitted (`nec1` without subdevice means `~device`).
+  - Defaults as in IRP: `nec1` and `nec2` take `255 - device`, `necx1` and `necx2` take the device; `panasonic` and `sony20` need one; the others have none.
+  - A `Code` is valid by construction (every field within the protocol's range) and stores the subdevice resolved, so `nec1:4:8 == nec1:4.251:8`; formatting leaves out a default subdevice. Protocol names are accepted in any case.
+- [x] `signal`: `Signal { carrier_hz, duty, intro, repeat, min_repeats }`, frames as `heapless::Vec<u16, 512>` of marks and spaces starting and ending with a mark, plus the trailing gap in microseconds as a separate `u32`, because some gaps exceed 65 ms.
   - How: frame timing is given either as a fixed gap after the last mark or as a fixed period from the start of the frame (the `^108m` of NEC); both are turned into the trailing gap when the frame is built.
-- [ ] Encoders, with the field layout and timings in a doc comment on each, written in IRP notation:
-  - [ ] `nec1`, `nec2` (repeats the full frame instead of the ditto), `necx1`, `necx2` (8-unit lead-in);
-  - [ ] `rc5`, `rc6` mode 0, with the toggle passed in by the caller;
-  - [ ] `sony12`, `sony15`, `sony20` (three frames at a 45 ms period: `min_repeats = 2`);
-  - [ ] `panasonic` (Kaseikyo with OEM bytes 2 and 32, XOR check byte);
-  - [ ] `jvc`, `rca` (58 kHz), `rca38` (38.7 kHz).
-- [ ] Tests: reference vectors for every protocol from known-good transmitters (the existing vectors for nec1, necx2, rc6, sony, panasonic and rca are ported as they are), total frame length for the period-based protocols, refusal of malformed codes and out-of-range fields.
-- [ ] Raw keys: `Signal` from `{carrierHz, intro, repeat?, minRepeats?}`, validated (even length, every duration non-zero, no mark over 20 ms, carrier 20–100 kHz, at most 512 durations).
+  - Encoders build frames with a `FrameBuilder` in IRP units: same-kind durations merge (biphase), a trailing space joins the gap, and an extent can start inside the frame (JVC). Its errors are encoder bugs, returned as `FrameError` instead of panicking on the board.
+  - Duty is a percentage, 33 by default. A `Signal` is about 2.1 KiB (two 1 KiB frames): phase 3 keeps signals in statics, not on task stacks.
+- [x] Encoders, with the field layout and timings in a doc comment on each, written in IRP notation (`core/src/encode.rs`):
+  - [x] `nec1`, `nec2` (repeats the full frame instead of the ditto), `necx1`, `necx2` (8-unit lead-in);
+  - [x] `rc5`, `rc6` mode 0, with the toggle passed in by the caller;
+  - [x] `sony12`, `sony15`, `sony20` (three frames at a 45 ms period: `min_repeats = 2`);
+  - [x] `panasonic` (Kaseikyo with OEM bytes 2 and 32, XOR check byte);
+  - [x] `jvc`, `rca` (58 kHz), `rca38` (38.7 kHz).
+  - Carriers are the IRP ones, so the NEC family is at 38.4 kHz, where suitd sent `nec1` at 38.0 kHz; the timings are the same.
+- [x] Tests: reference vectors for every protocol from known-good transmitters (the existing vectors for nec1, necx2, rc6, sony, panasonic and rca are ported as they are), total frame length for the period-based protocols, refusal of malformed codes and out-of-range fields.
+  - From the lab-director vectors (suitd on the lab's Arduino blasters): `necx2:7.7:104` and `nec1:0.191:21` duration for duration, the TCL `rca`/`rca38` bits `0xF2D0D2`, the Panasonic bytes, the Sony fields and 45 ms frames, the RC6 107 ms frames and toggle.
+  - Encoded by hand from the IRP: the full frames of `rc5:5:35`, `rc6:0:32` and `sony12:1:51`; the NECx1 ditto; JVC lead-in and 59.08 ms period.
+  - Still without a vector from a real transmitter: `nec2`, `necx1`, `rc5`, `sony20`, `jvc`. Phase 3 (a real receiver) and the phase 5 loopback check them.
+- [x] Raw keys: `Signal` from `{carrierHz, intro, repeat?, minRepeats?}`, validated (even length, every duration non-zero, no mark over 20 ms, carrier 20–100 kHz, at most 512 durations).
+  - Also refused: a space inside a frame over 32 767 µs (the 15 bits of an RMT entry at 1 µs), and `minRepeats` without a repeat frame. Errors name the frame and the index of the bad duration.
 
 Exit check: `cargo test` in `core/` passes, with every protocol covered.
+Status: done, 62 tests in `core/` pass.
 
 ## Phase 3 — Transmitting one key
 

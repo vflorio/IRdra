@@ -1,0 +1,408 @@
+//! What the transmitter plays: frames of marks and spaces on a carrier.
+//!
+//! Every key, code or raw, becomes a [`Signal`] before transmission. A [`Frame`] holds the marks
+//! and spaces in microseconds, starting and ending with a mark; the silence after its last mark is
+//! kept apart as [`Frame::gap_us`], because it can exceed the 16 bits of a duration (and the RMT
+//! never plays it: the transmitter waits it out on a timer).
+
+use core::fmt;
+
+/// Most durations in one frame: the RMT memory of the transmitter (4 blocks of 128 entries).
+pub const FRAME_MAX: usize = 512;
+
+/// Carrier duty cycle when the key does not say otherwise.
+pub const DUTY_DEFAULT_PERCENT: u8 = 33;
+
+/// Raw keys: accepted carrier range.
+pub const CARRIER_MIN_HZ: u32 = 20_000;
+pub const CARRIER_MAX_HZ: u32 = 100_000;
+/// Raw keys: longest mark; anything longer is not a remote, and would heat the LEDs.
+pub const MARK_MAX_US: u32 = 20_000;
+/// Raw keys: longest space inside a frame, the 15-bit limit of an RMT entry at 1 µs.
+pub const SPACE_MAX_US: u32 = 32_767;
+
+pub type Durations = heapless::Vec<u16, FRAME_MAX>;
+
+/// One frame: marks and spaces, then the silence before the next frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    /// Odd length: mark, space, …, mark. Every duration is non-zero.
+    durations: Durations,
+    gap_us: u32,
+}
+
+impl Frame {
+    /// Marks and spaces in microseconds, starting and ending with a mark.
+    pub fn durations(&self) -> &[u16] {
+        &self.durations
+    }
+
+    /// Silence after the last mark, before the next frame may start.
+    pub fn gap_us(&self) -> u32 {
+        self.gap_us
+    }
+
+    /// From the first mark to the end of the gap.
+    pub fn length_us(&self) -> u32 {
+        self.durations.iter().map(|&d| u32::from(d)).sum::<u32>() + self.gap_us
+    }
+}
+
+/// A key ready for the transmitter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Signal {
+    carrier_hz: u32,
+    duty_percent: u8,
+    intro: Frame,
+    repeat: Option<Frame>,
+    min_repeats: u8,
+}
+
+impl Signal {
+    pub fn carrier_hz(&self) -> u32 {
+        self.carrier_hz
+    }
+
+    pub fn duty_percent(&self) -> u8 {
+        self.duty_percent
+    }
+
+    /// Sent once, when the key is pressed.
+    pub fn intro(&self) -> &Frame {
+        &self.intro
+    }
+
+    /// Sent while the key is held; `None` if the key has nothing to repeat.
+    pub fn repeat(&self) -> Option<&Frame> {
+        self.repeat.as_ref()
+    }
+
+    /// Repeats sent even on a short press.
+    pub fn min_repeats(&self) -> u8 {
+        self.min_repeats
+    }
+
+    /// A protocol signal, from frames its encoder built. Full-frame protocols pass the intro again
+    /// as the repeat.
+    pub(crate) fn encoded(carrier_hz: u32, intro: Frame, repeat: Frame, min_repeats: u8) -> Self {
+        Self { carrier_hz, duty_percent: DUTY_DEFAULT_PERCENT, intro, repeat: Some(repeat), min_repeats }
+    }
+
+    /// Validates a raw key and turns it into a signal.
+    pub fn from_raw(raw: &Raw<'_>) -> Result<Self, RawError> {
+        let carrier_hz = (CARRIER_MIN_HZ..=CARRIER_MAX_HZ)
+            .contains(&raw.carrier_hz)
+            .then_some(raw.carrier_hz)
+            .ok_or(RawError::Carrier(raw.carrier_hz))?;
+        let intro = raw_frame(Part::Intro, raw.intro)?;
+        let repeat = raw.repeat.map(|r| raw_frame(Part::Repeat, r)).transpose()?;
+        if repeat.is_none() && raw.min_repeats > 0 {
+            return Err(RawError::MinRepeatsWithoutRepeat);
+        }
+        Ok(Self { carrier_hz, duty_percent: DUTY_DEFAULT_PERCENT, intro, repeat, min_repeats: raw.min_repeats })
+    }
+}
+
+/// A raw key as the API receives it: durations in microseconds, alternating mark and space,
+/// starting with a mark and ending with the space that follows the frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Raw<'a> {
+    pub carrier_hz: u32,
+    pub intro: &'a [u32],
+    pub repeat: Option<&'a [u32]>,
+    pub min_repeats: u8,
+}
+
+/// Which frame of a raw key an error is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Intro,
+    Repeat,
+}
+
+impl fmt::Display for Part {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Intro => "intro",
+            Self::Repeat => "repeat",
+        })
+    }
+}
+
+/// Why a raw key was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawError {
+    Carrier(u32),
+    /// Not mark, space, …, mark, space: the length is odd, or there is no mark at all.
+    NotMarkSpacePairs(Part),
+    TooLong(Part),
+    ZeroDuration {
+        part: Part,
+        index: usize,
+    },
+    MarkTooLong {
+        part: Part,
+        index: usize,
+    },
+    SpaceTooLong {
+        part: Part,
+        index: usize,
+    },
+    MinRepeatsWithoutRepeat,
+}
+
+impl fmt::Display for RawError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Carrier(hz) => write!(f, "carrier {hz} Hz out of range {CARRIER_MIN_HZ}..={CARRIER_MAX_HZ}"),
+            Self::NotMarkSpacePairs(p) => write!(f, "{p}: expected mark, space pairs ending with the trailing gap"),
+            Self::TooLong(p) => write!(f, "{p}: more than {FRAME_MAX} durations"),
+            Self::ZeroDuration { part, index } => write!(f, "{part}[{index}]: duration is zero"),
+            Self::MarkTooLong { part, index } => write!(f, "{part}[{index}]: mark longer than {MARK_MAX_US} us"),
+            Self::SpaceTooLong { part, index } => write!(f, "{part}[{index}]: space longer than {SPACE_MAX_US} us"),
+            Self::MinRepeatsWithoutRepeat => f.write_str("minRepeats needs a repeat frame"),
+        }
+    }
+}
+
+/// Validates one raw frame: the last duration is the gap, the others alternate mark and space.
+fn raw_frame(part: Part, durations: &[u32]) -> Result<Frame, RawError> {
+    let (&gap_us, body) = match durations.split_last() {
+        Some(split) if durations.len().is_multiple_of(2) => split,
+        _ => return Err(RawError::NotMarkSpacePairs(part)),
+    };
+    if durations.len() > FRAME_MAX {
+        return Err(RawError::TooLong(part));
+    }
+    let checked = |(index, &us): (usize, &u32)| {
+        let (limit, too_long) = if index % 2 == 0 {
+            (MARK_MAX_US, RawError::MarkTooLong { part, index })
+        } else {
+            (SPACE_MAX_US, RawError::SpaceTooLong { part, index })
+        };
+        match us {
+            0 => Err(RawError::ZeroDuration { part, index }),
+            // The limits are below u16::MAX: the conversion cannot fail once they hold.
+            us if us <= limit => u16::try_from(us).map_err(|_| too_long),
+            _ => Err(too_long),
+        }
+    };
+    let durations = body.iter().enumerate().map(checked).collect::<Result<Durations, _>>()?;
+    if gap_us == 0 {
+        return Err(RawError::ZeroDuration { part, index: body.len() });
+    }
+    Ok(Frame { durations, gap_us })
+}
+
+/// An encoder bug: the frame does not fit the limits of a [`Frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameError {
+    TooLong,
+    DurationTooLong,
+    /// The frame's marks and spaces outlast the period it must fit in.
+    PeriodTooShort,
+    NoMark,
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::TooLong => "frame too long",
+            Self::DurationTooLong => "duration over 16 bits",
+            Self::PeriodTooShort => "frame longer than its period",
+            Self::NoMark => "frame without a mark",
+        })
+    }
+}
+
+/// Bit order of a field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Order {
+    Lsb,
+    Msb,
+}
+
+/// How a bit is sent, in protocol units as in IRP: positive for a mark, negative for a space.
+/// `<1,-1|1,-3>` is `BitSpec { zero: [1, -1], one: [1, -3] }`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BitSpec {
+    pub zero: [i8; 2],
+    pub one: [i8; 2],
+}
+
+/// Builds a frame from durations in protocol units.
+///
+/// Adjacent durations of the same kind merge (biphase codes give a space followed by a space),
+/// a space before the first mark is dropped, and a trailing space becomes part of the gap.
+/// The first error is kept and returned by `finish_*`, so encoders read as plain IRP.
+pub(crate) struct FrameBuilder {
+    unit_us: u32,
+    durations: Durations,
+    /// Time from the first mark to the end of the last duration pushed.
+    elapsed_us: u32,
+    /// Where an IRP extent (`^108m`) is measured from.
+    period_start_us: u32,
+    error: Option<FrameError>,
+}
+
+impl FrameBuilder {
+    pub fn new(unit_us: u32) -> Self {
+        Self { unit_us, durations: Durations::new(), elapsed_us: 0, period_start_us: 0, error: None }
+    }
+
+    /// Pushes durations in units: positive for a mark, negative for a space.
+    pub fn units(&mut self, units: &[i8]) -> &mut Self {
+        for &u in units {
+            self.push(u > 0, u32::from(u.unsigned_abs()) * self.unit_us);
+        }
+        self
+    }
+
+    /// Pushes the low `count` bits of `value`.
+    pub fn bits(&mut self, spec: BitSpec, value: u32, count: u8, order: Order) -> &mut Self {
+        for i in 0..count {
+            let shift = match order {
+                Order::Lsb => i,
+                Order::Msb => count - 1 - i,
+            };
+            let units = if (value >> shift) & 1 == 1 { spec.one } else { spec.zero };
+            self.units(&units);
+        }
+        self
+    }
+
+    /// Starts the period of an IRP extent here, for extents inside a repeated group (JVC).
+    pub fn start_period(&mut self) -> &mut Self {
+        self.period_start_us = self.elapsed_us;
+        self
+    }
+
+    /// Ends the frame with a fixed silence after it, in units (`-173` in IRP).
+    pub fn finish_gap(&mut self, units: u32) -> Result<Frame, FrameError> {
+        let gap_us = units * self.unit_us;
+        self.finish(|_, trailing_space| Ok(trailing_space + gap_us))
+    }
+
+    /// Ends the frame so that it lasts `period_us` from the start of its period (`^108m` in IRP).
+    pub fn finish_period(&mut self, period_us: u32) -> Result<Frame, FrameError> {
+        let start = self.period_start_us;
+        self.finish(|end_of_last_mark, _| {
+            period_us.checked_sub(end_of_last_mark - start).filter(|&gap| gap > 0).ok_or(FrameError::PeriodTooShort)
+        })
+    }
+
+    fn push(&mut self, mark: bool, us: u32) {
+        let last_is_mark = self.durations.len() % 2 == 1;
+        if us == 0 || (!mark && self.durations.is_empty()) {
+            return;
+        }
+        let result = if mark == last_is_mark {
+            // Same kind as the last one: lengthen it.
+            self.durations.last_mut().map_or(Err(FrameError::NoMark), |last| {
+                u16::try_from(u32::from(*last) + us).map(|d| *last = d).map_err(|_| FrameError::DurationTooLong)
+            })
+        } else {
+            u16::try_from(us)
+                .map_err(|_| FrameError::DurationTooLong)
+                .and_then(|d| self.durations.push(d).map_err(|_| FrameError::TooLong))
+        };
+        self.elapsed_us += us;
+        if let Err(e) = result {
+            self.error.get_or_insert(e);
+        }
+    }
+
+    /// Drops a trailing space and computes the gap with `gap(end of the last mark, trailing space)`.
+    fn finish(&mut self, gap: impl FnOnce(u32, u32) -> Result<u32, FrameError>) -> Result<Frame, FrameError> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let trailing_space =
+            if self.durations.len().is_multiple_of(2) { self.durations.pop().map_or(0, u32::from) } else { 0 };
+        if self.durations.is_empty() {
+            return Err(FrameError::NoMark);
+        }
+        let gap_us = gap(self.elapsed_us - trailing_space, trailing_space)?;
+        Ok(Frame { durations: core::mem::take(&mut self.durations), gap_us })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PULSE_DISTANCE: BitSpec = BitSpec { zero: [1, -1], one: [1, -3] };
+    const BIPHASE: BitSpec = BitSpec { zero: [1, -1], one: [-1, 1] };
+
+    fn frame(durations: &[u16], gap_us: u32) -> Frame {
+        Frame { durations: Durations::from_slice(durations).unwrap(), gap_us }
+    }
+
+    #[test]
+    fn builds_pulse_distance_bits() {
+        let f =
+            FrameBuilder::new(100).units(&[8, -4]).bits(PULSE_DISTANCE, 0b01, 2, Order::Lsb).units(&[1]).finish_gap(10);
+        assert_eq!(f, Ok(frame(&[800, 400, 100, 300, 100, 100, 100], 1000)));
+    }
+
+    #[test]
+    fn merges_adjacent_durations_of_the_same_kind() {
+        // msb 1, 0: space mark, mark space -> the marks merge, the trailing space joins the gap.
+        let f = FrameBuilder::new(100).units(&[1]).bits(BIPHASE, 0b10, 2, Order::Msb).finish_period(1000);
+        assert_eq!(f, Ok(frame(&[100, 100, 200], 600)));
+    }
+
+    #[test]
+    fn period_counts_from_the_first_mark_or_from_start_period() {
+        let f = FrameBuilder::new(100).units(&[2, -1, 1]).finish_period(1000).unwrap();
+        assert_eq!((f.gap_us(), f.length_us()), (600, 1000));
+        let f = FrameBuilder::new(100).units(&[2, -1]).start_period().units(&[1]).finish_period(1000).unwrap();
+        assert_eq!((f.gap_us(), f.length_us()), (900, 1300));
+    }
+
+    #[test]
+    fn refuses_frames_that_break_the_limits() {
+        assert_eq!(FrameBuilder::new(100).units(&[5, -5, 5]).finish_period(900), Err(FrameError::PeriodTooShort));
+        assert_eq!(FrameBuilder::new(100).units(&[-5]).finish_gap(1), Err(FrameError::NoMark));
+        assert_eq!(FrameBuilder::new(1000).units(&[60, 10]).finish_gap(1), Err(FrameError::DurationTooLong));
+        let mut long = FrameBuilder::new(1);
+        for _ in 0..=FRAME_MAX / 2 {
+            long.units(&[1, -1]);
+        }
+        assert_eq!(long.finish_gap(1), Err(FrameError::TooLong));
+    }
+
+    fn raw<'a>(intro: &'a [u32], repeat: Option<&'a [u32]>, min_repeats: u8) -> Raw<'a> {
+        Raw { carrier_hz: 38_000, intro, repeat, min_repeats }
+    }
+
+    #[test]
+    fn accepts_a_raw_key() {
+        let s = Signal::from_raw(&raw(&[9000, 4500, 560, 40_000], Some(&[9000, 2250, 560, 96_000]), 1)).unwrap();
+        assert_eq!((s.carrier_hz(), s.duty_percent(), s.min_repeats()), (38_000, DUTY_DEFAULT_PERCENT, 1));
+        assert_eq!(s.intro(), &frame(&[9000, 4500, 560], 40_000));
+        assert_eq!(s.repeat(), Some(&frame(&[9000, 2250, 560], 96_000)));
+        assert_eq!(Signal::from_raw(&raw(&[560, 70_000], None, 0)).unwrap().repeat(), None);
+    }
+
+    #[test]
+    fn refuses_invalid_raw_keys() {
+        use Part::*;
+        let refused = |r: Raw<'_>| Signal::from_raw(&r).unwrap_err();
+        let ok: &[u32] = &[560, 560];
+        assert_eq!(refused(Raw { carrier_hz: 19_999, ..raw(ok, None, 0) }), RawError::Carrier(19_999));
+        assert_eq!(refused(Raw { carrier_hz: 100_001, ..raw(ok, None, 0) }), RawError::Carrier(100_001));
+        assert_eq!(refused(raw(&[], None, 0)), RawError::NotMarkSpacePairs(Intro));
+        assert_eq!(refused(raw(&[560, 560, 560], None, 0)), RawError::NotMarkSpacePairs(Intro));
+        assert_eq!(refused(raw(ok, Some(&[560]), 0)), RawError::NotMarkSpacePairs(Repeat));
+        assert_eq!(refused(raw(&[560, 0, 560, 560], None, 0)), RawError::ZeroDuration { part: Intro, index: 1 });
+        assert_eq!(refused(raw(ok, Some(&[560, 0]), 0)), RawError::ZeroDuration { part: Repeat, index: 1 });
+        assert_eq!(refused(raw(&[20_001, 560], None, 0)), RawError::MarkTooLong { part: Intro, index: 0 });
+        assert_eq!(refused(raw(&[560, 32_768, 560, 560], None, 0)), RawError::SpaceTooLong { part: Intro, index: 1 });
+        assert_eq!(refused(raw(&[560; FRAME_MAX + 2], None, 0)), RawError::TooLong(Intro));
+        assert_eq!(refused(raw(ok, None, 1)), RawError::MinRepeatsWithoutRepeat);
+        // At the limits.
+        assert!(Signal::from_raw(&raw(&[20_000, 32_767, 560, 1], None, 0)).is_ok());
+        assert!(Signal::from_raw(&raw(&[560; FRAME_MAX], None, 0)).is_ok());
+    }
+}

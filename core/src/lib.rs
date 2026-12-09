@@ -9,10 +9,16 @@
 
 pub mod api;
 pub mod channel;
+pub mod code;
 pub mod console;
+pub mod encode;
 pub mod http;
 pub mod net;
+pub mod signal;
 pub mod status;
 mod text;
 
 pub use channel::{Channel, InvalidChannel};
+pub use code::{Code, CodeError, Protocol};
+pub use encode::{Toggle, encode};
+pub use signal::{Frame, Raw, RawError, Signal};

@@ -94,6 +94,7 @@ A key is either a **code** or **raw** timings.
 
 A code uses the notation common to IR protocol databases: `protocol:device[.subdevice]:function`, numbers in decimal, for example `nec1:4.251:8` or `rc6:0:12`.
 The protocol names the encoding; device, subdevice and function are its fields.
+An omitted subdevice takes the protocol's default: `255 - device` for `nec1` and `nec2`, the device itself for `necx1` and `necx2`; `panasonic` and `sony20` need one, and the other protocols have none.
 Planned protocols, all both encoded and decoded: `nec1`, `nec2`, `necx1`, `necx2`, `rc5`, `rc6`, `sony12`, `sony15`, `sony20`, `panasonic` (Kaseikyo), `jvc`, `rca`, `rca38`.
 
 Raw timings are the fallback for anything else, and the format captures come back in, so a learned key can be replayed verbatim:
