@@ -110,10 +110,13 @@ Exit check: a real device on a channel reacts to a key of each protocol, short a
 
 ## Phase 4 — Capturing
 
-- [ ] `rx`: RMT RX channel on GPIO5 (inverted: the TSOP output is active low), 4 memory blocks, 1 µs ticks, glitch filter at the maximum (~3 µs), idle threshold 15 ms so that each frame is one capture; re-arm immediately after each frame.
+- [ ] `rx`: RMT RX channel on GPIO5 (inverted: the TSOP output is active low), 4 memory blocks, 1 µs ticks, glitch filter at the maximum (~3 µs), idle threshold 15 ms; re-arm immediately after each burst. A burst may hold several frames (RCA's gap is 7.4 ms): `capture` splits them at spaces of 6 ms or more, so the threshold may be anything from 6 ms up.
 - [ ] PCNT unit on GPIO14 counting the TSMP98000 carrier pulses; read and clear it at the end of each frame; `carrier = pulses / total mark time`.
   - How to validate: transmit known carriers (36, 38, 40, 56, 58 kHz) from one of the board's own channels at the receivers and compare. If the estimate is off by more than about 2 %, because the TSOP envelope is stretched or shortened by tens of microseconds per mark, switch to measuring the period directly: a second RMT RX channel on GPIO14 at 80 MHz resolution with one memory block records the first few dozen carrier cycles of the frame (the TX and TSOP channels then get 3 and 4 blocks).
-- [ ] `capture` in `core/`: group frames into a key press (ends after 250 ms of silence); split intro and repeats; recognise a ditto (a short frame that differs from the intro) versus full-frame repeats.
+- [x] `capture` in `core/`: group frames into a key press (ends after 250 ms of silence); split intro and repeats; recognise a ditto (a short frame that differs from the intro) versus full-frame repeats.
+  - Done (`core/src/capture.rs`). A `Grouper` takes each burst with its start time and carrier pulse count, and returns a `Press` when a later burst or a `poll` finds 250 ms of silence (`deadline_us` says when to poll). The press keeps the intro, the first repeat frame, the number of repeats and the measured gaps; frames of fewer than two marks are dropped as noise, and a later frame unlike the first repeat marks the press `irregular`.
+  - Gaps not measured are filled in: 50 ms after a lone frame; after a single repeat, the gap that keeps the intro's period (exact for NEC dittos).
+  - Carrier: pulses over the total mark time, with the receiver's mark excess as a parameter, since the TSOP marks are longer than the real ones (about 15 % low uncorrected with 100 µs of excess). The bench check below decides whether a fixed correction is enough. Meanwhile the decoder's `rca`/`rca38` threshold is at 45 kHz, so that the low error cannot flip it.
 - [ ] `POST /learn` returning the raw capture, and the console command `learn`.
 - [ ] Flag captures overlapping a transmission of the board (`duringTx`): the transmitter publishes a "busy until" timestamp that the learner compares with the capture times.
 

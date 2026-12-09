@@ -407,8 +407,10 @@ fn jvc(received: &Received<'_>) -> Option<Decoded> {
     Code::new(Protocol::Jvc, d, None, f).ok().map(plain)
 }
 
-/// `rca {58k,460,msb}<1,-2|1,-4>(8,-8,D:4,F:8,~D:4,~F:8,1,-16)`; below 48 kHz it is `rca38`
-/// (38.7 kHz), and without a carrier measurement `rca`.
+/// `rca {58k,460,msb}<1,-2|1,-4>(8,-8,D:4,F:8,~D:4,~F:8,1,-16)`; below 45 kHz it is `rca38`
+/// (38.7 kHz), and without a carrier measurement `rca`. The threshold is below the middle because
+/// a carrier measured over the receiver's marks only errs low (see `capture::Press::carrier_hz`):
+/// 58 kHz still reads above 45 kHz with 150 µs of uncorrected mark excess.
 fn rca(received: &Received<'_>) -> Option<Decoded> {
     let mut r = Reader::new(received.intro, RCA)?;
     r.lead(8, 8)?;
@@ -417,7 +419,7 @@ fn rca(received: &Received<'_>) -> Option<Decoded> {
     r.exactly(1)?;
     r.end()?;
     let protocol = match received.carrier_hz {
-        Some(hz) if hz < 48_000 => Protocol::Rca38,
+        Some(hz) if hz < 45_000 => Protocol::Rca38,
         _ => Protocol::Rca,
     };
     let code = Code::new(protocol, d, None, f).ok();
@@ -496,7 +498,7 @@ mod tests {
     #[test]
     fn the_carrier_tells_rca_from_rca38() {
         let s = signal(&code("rca:15:45"), Toggle::default());
-        for (carrier_hz, text) in [(Some(57_000), "rca:15:45"), (Some(38_900), "rca38:15:45"), (None, "rca:15:45")] {
+        for (carrier_hz, text) in [(Some(46_000), "rca:15:45"), (Some(38_900), "rca38:15:45"), (None, "rca:15:45")] {
             assert_eq!(decode(&Received { carrier_hz, ..received(&s) }).map(|d| d.code), Some(code(text)));
         }
     }
