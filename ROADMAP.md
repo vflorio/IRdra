@@ -119,7 +119,9 @@ Exit check: a real device on a channel reacts to a key of each protocol, short a
   - Gaps not measured are filled in: 50 ms after a lone frame; after a single repeat, the gap that keeps the intro's period (exact for NEC dittos).
   - Carrier: pulses over the total mark time, with the receiver's mark excess as a parameter, since the TSOP marks are longer than the real ones (about 15 % low uncorrected with 100 µs of excess). The bench check below decides whether a fixed correction is enough. Meanwhile the decoder's `rca`/`rca38` threshold is at 45 kHz, so that the low error cannot flip it.
 - [ ] `POST /learn` returning the raw capture, and the console command `learn`.
-- [ ] Flag captures overlapping a transmission of the board (`duringTx`): the transmitter publishes a "busy until" timestamp that the learner compares with the capture times.
+  - Ready in `core/`: `capture::Report::new(press, during_tx)` estimates the carrier and decodes the press, and `api::capture_json` renders it. Its `raw` member parses back with `send::parse_send` to the very frames captured (tested). The JSON of the largest capture is up to 6.5 KiB (`CAPTURE_JSON_MAX`): render it once in the learner, into a shared buffer that every subscriber reads.
+  - `MARK_EXCESS_US`, the correction of the carrier estimate, is 0 until the bench measures the TSOP's mark excess.
+- [ ] Flag captures overlapping a transmission of the board (`duringTx`): the transmitter publishes a "busy until" timestamp that the learner compares with the capture times. `Press::overlaps(from, until)` is ready in `core/`.
 
 Exit check: a key pressed on a remote comes back with intro, repeats and a carrier within 2 % of the real one; replaying the capture as a raw key works on the device.
 

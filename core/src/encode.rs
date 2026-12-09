@@ -19,6 +19,10 @@ impl Toggle {
         Self(set)
     }
 
+    pub fn is_set(self) -> bool {
+        self.0
+    }
+
     /// The toggle for the next key.
     #[must_use]
     pub fn flipped(self) -> Self {

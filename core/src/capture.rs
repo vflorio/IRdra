@@ -8,7 +8,7 @@
 //! Everything here is pure: time comes in as microsecond timestamps, so the whole policy is tested
 //! on the host.
 
-use crate::decode::Received;
+use crate::decode::{Decoded, Received, decode};
 use crate::signal::{CARRIER_MAX_HZ, CARRIER_MIN_HZ, Durations};
 
 /// Silence that ends a key press.
@@ -23,6 +23,10 @@ pub const FRAME_GAP_MIN_US: u16 = 6_000;
 
 /// Gap after a frame when nothing followed it: long enough for any known protocol.
 pub const GAP_DEFAULT_US: u32 = 50_000;
+
+/// How much longer the board's receiver makes each mark, to correct the carrier estimate with.
+/// Zero until measured on the bench: the decoders measure it on every frame they read.
+pub const MARK_EXCESS_US: u32 = 0;
 
 /// Durations of a frame and of the same frame seen again differ by at most this fraction (1/5),
 /// or by [`SAME_SLACK_US`], whichever is larger.
@@ -155,6 +159,12 @@ impl Press {
         u32::try_from(hz).ok().filter(|hz| (CARRIER_MIN_HZ..=CARRIER_MAX_HZ).contains(hz))
     }
 
+    /// Whether the press overlaps the time from `from_us` to `until_us` (a transmission of the
+    /// board, which its own receivers may have seen).
+    pub fn overlaps(&self, from_us: u64, until_us: u64) -> bool {
+        self.start_us < until_us && from_us < self.end_us
+    }
+
     /// What a decoder needs of the press.
     pub fn received(&self, carrier_hz: Option<u32>) -> Received<'_> {
         Received { carrier_hz, intro: &self.intro.durations, repeat: self.repeat.as_ref().map(|r| &r.durations[..]) }
@@ -202,6 +212,23 @@ impl Press {
         let marks = burst.iter().step_by(2);
         self.marks += u32::try_from(marks.len()).unwrap_or(u32::MAX);
         self.mark_us += marks.map(|&d| u64::from(d)).sum::<u64>();
+    }
+}
+
+/// What the learner reports of a press: the press, its carrier and the code it decodes to.
+#[derive(Clone, Copy, Debug)]
+pub struct Report<'a> {
+    pub press: &'a Press,
+    pub carrier_hz: Option<u32>,
+    pub decoded: Option<Decoded>,
+    /// The press overlapped a transmission of the board.
+    pub during_tx: bool,
+}
+
+impl<'a> Report<'a> {
+    pub fn new(press: &'a Press, during_tx: bool) -> Self {
+        let carrier_hz = press.carrier_hz(MARK_EXCESS_US);
+        Self { press, carrier_hz, decoded: decode(&press.received(carrier_hz)), during_tx }
     }
 }
 
@@ -467,6 +494,16 @@ mod tests {
         assert_eq!(finished(&bursts).carrier_hz(0), None);
         bursts[0].2 = 1;
         assert_eq!(finished(&bursts).carrier_hz(0), None);
+    }
+
+    #[test]
+    fn overlap_with_a_transmission() {
+        let press = finished(&played(&signal("rc5:5:35"), 0, 10_000, 0));
+        let end = press.end_us();
+        assert!(press.overlaps(0, 10_001));
+        assert!(press.overlaps(end - 1, end + 5));
+        assert!(!press.overlaps(0, 10_000));
+        assert!(!press.overlaps(end, end + 5));
     }
 
     #[test]

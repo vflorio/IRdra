@@ -202,10 +202,14 @@ A capture, as returned by `/learn` and `/events`:
 
 ```json
 { "code": "nec1:4.251:8", "carrierHz": 37950, "repeats": 3, "repeatKind": "ditto", "toggle": null,
-  "duringTx": false, "raw": { "carrierHz": 37950, "intro": ["…"], "repeat": ["…"] } }
+  "duringTx": false, "irregular": false,
+  "raw": { "carrierHz": 37950, "intro": ["…"], "repeat": ["…"], "minRepeats": 3 } }
 ```
 
 `code` is `null` when no decoder matched.
+`repeatKind` is `none` (a single frame), `same` (the intro sent again) or `ditto` (a different repeat frame).
+`irregular` means a later frame differed from the first repeat, so the raw key is not a faithful copy of the press.
+`raw` is a raw key as `/send` takes it: a learned key replays verbatim. Its `minRepeats` is the number of repeats seen, so keys are best learned with a short press, and its `carrierHz` is 38 000 when the carrier was not measured (top-level `carrierHz` is then `null`).
 
 ### Limits
 

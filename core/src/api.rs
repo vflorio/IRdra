@@ -7,6 +7,7 @@ use core::fmt::{Display, Write};
 
 use serde::Serialize;
 
+use crate::capture::{CapturedFrame, RepeatKind, Report};
 use crate::channel::Channel;
 use crate::http::{self, HttpError, Method, Parsed, Request, Response, Status};
 use crate::net::{Duplex, Ipv4Config, LinkStatus};
@@ -140,6 +141,86 @@ fn render_error(error: HttpError, out: &mut [u8]) -> Result<usize, HttpError> {
 
 fn to_json(value: &impl Serialize, buf: &mut [u8]) -> Result<usize, HttpError> {
     serde_json_core::to_slice(value, buf).map_err(|_| HttpError::ResponseTooLarge)
+}
+
+/// Largest capture JSON: two frames of 512 durations of up to five digits, and the rest.
+pub const CAPTURE_JSON_MAX: usize = 6_656;
+
+/// Carrier put in a capture's raw key when none was measured, so that it can still be replayed.
+pub const RAW_CARRIER_DEFAULT_HZ: u32 = 38_000;
+
+/// Renders a capture as `/learn` returns it and `/events` sends it. Its `raw` member is a raw key
+/// as `POST /channels/{n}/send` takes it, so a learned key replays verbatim; its `minRepeats` is
+/// the number of repeats seen, so keys are best learned with a short press.
+pub fn capture_json(report: &Report<'_>, buf: &mut [u8]) -> Result<usize, HttpError> {
+    let press = report.press;
+    let frame = |f, gap_us| FrameBody::new(f, gap_us);
+    let repeat = press.repeat().zip(press.repeat_gap_us()).map(|(f, gap)| frame(f, gap));
+    let body = CaptureBody {
+        code: report.decoded.map(|d| text(d.code)),
+        carrier_hz: report.carrier_hz,
+        repeats: press.repeats(),
+        repeat_kind: match press.repeat_kind() {
+            RepeatKind::None => "none",
+            RepeatKind::Same => "same",
+            RepeatKind::Ditto => "ditto",
+        },
+        toggle: report.decoded.and_then(|d| d.toggle).map(|t| u8::from(t.is_set())),
+        during_tx: report.during_tx,
+        irregular: press.irregular(),
+        raw: RawBody {
+            carrier_hz: report.carrier_hz.unwrap_or(RAW_CARRIER_DEFAULT_HZ),
+            min_repeats: if repeat.is_some() { u8::try_from(press.repeats()).unwrap_or(u8::MAX) } else { 0 },
+            intro: frame(press.intro(), press.intro_gap_us()),
+            repeat,
+        },
+    };
+    to_json(&body, buf)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureBody<'a> {
+    code: Option<Text<32>>,
+    carrier_hz: Option<u32>,
+    repeats: u16,
+    repeat_kind: &'static str,
+    toggle: Option<u8>,
+    during_tx: bool,
+    irregular: bool,
+    raw: RawBody<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RawBody<'a> {
+    carrier_hz: u32,
+    intro: FrameBody<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repeat: Option<FrameBody<'a>>,
+    min_repeats: u8,
+}
+
+/// A frame as raw keys write it: the durations, then the gap.
+struct FrameBody<'a> {
+    durations: &'a [u16],
+    gap_us: u32,
+}
+
+impl<'a> FrameBody<'a> {
+    fn new(frame: &'a CapturedFrame, gap_us: u32) -> Self {
+        Self { durations: frame.durations(), gap_us }
+    }
+}
+
+impl Serialize for FrameBody<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.durations.len() + 1))?;
+        self.durations.iter().try_for_each(|d| seq.serialize_element(d))?;
+        seq.serialize_element(&self.gap_us)?;
+        seq.end()
+    }
 }
 
 /// The reply to a send request.
@@ -395,5 +476,56 @@ mod tests {
         assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
         let reply = reply_text(reply_cancelled(2, &mut out), &out);
         assert!(reply.ends_with(r#"{"ok":true,"cancelled":2}"#), "{reply}");
+    }
+
+    #[test]
+    fn a_capture_replays_as_a_raw_key() {
+        use crate::capture::{Burst, Grouper};
+        use crate::key::{RAW_SLOTS, RawPool, Source};
+        use crate::{Code, Toggle, encode};
+
+        let nec = encode(&"nec1:4:8".parse::<Code>().unwrap(), Toggle::default()).unwrap();
+        let mut grouper = Grouper::new();
+        let mut at = 0;
+        for frame in [nec.intro(), nec.repeat().unwrap()] {
+            let pulses = frame.durations().iter().step_by(2).map(|&d| u32::from(d)).sum::<u32>() * 384 / 10_000;
+            assert!(
+                grouper.push(&Burst { start_us: at, durations: frame.durations(), carrier_pulses: pulses }).is_none()
+            );
+            at += u64::from(frame.length_us());
+        }
+        let press = grouper.poll(u64::MAX).unwrap();
+        let mut buf = [0u8; CAPTURE_JSON_MAX];
+        let n = capture_json(&Report::new(&press, false), &mut buf).unwrap();
+        let json = core::str::from_utf8(&buf[..n]).unwrap();
+        // Whole pulses counted over 30 ms of marks: the carrier is within 40 Hz.
+        assert!(json.starts_with(r#"{"code":"nec1:4:8","carrierHz":383"#), "{json}");
+        let fields = r#","repeats":1,"repeatKind":"ditto","toggle":null,"duringTx":false,"irregular":false,"#;
+        assert!(json.contains(fields), "{json}");
+        assert!(json.contains(r#""intro":[9024,4512,564,564,"#), "{json}");
+        assert!(json.ends_with(r#""repeat":[9024,2256,564,96156],"minRepeats":1}}"#), "{json}");
+
+        // The raw member, sent back as a key, gives the frames that were captured.
+        let raw = &json[json.find(r#""raw":"#).unwrap() + 6..json.len() - 1];
+        let mut pool = RawPool::new();
+        let job = crate::send::parse_send(format!(r#"{{"keys":[{{"raw":{raw}}}]}}"#).as_bytes(), &mut pool).unwrap();
+        let key = job.keys.into_iter().next().unwrap();
+        assert!(matches!(key.source, Source::Raw(_)));
+        let replayed = key.signal(Toggle::default(), &pool).unwrap();
+        assert_eq!((replayed.intro(), replayed.repeat()), (nec.intro(), nec.repeat()));
+        key.release(&mut pool);
+        assert_eq!(pool.free_slots(), RAW_SLOTS);
+    }
+
+    #[test]
+    fn the_largest_capture_fits() {
+        use crate::capture::{Burst, Grouper};
+        let frame: Vec<u16> = (0..511).map(|i| if i % 2 == 0 { 30_000 } else { 5_999 }).collect();
+        let mut grouper = Grouper::new();
+        let _ = grouper.push(&Burst { start_us: 0, durations: &frame, carrier_pulses: 0 });
+        let _ = grouper.push(&Burst { start_us: 20_000_000, durations: &frame, carrier_pulses: 0 });
+        let press = grouper.poll(u64::MAX).unwrap();
+        let mut buf = [0u8; CAPTURE_JSON_MAX];
+        assert!(capture_json(&Report::new(&press, true), &mut buf).is_ok());
     }
 }
