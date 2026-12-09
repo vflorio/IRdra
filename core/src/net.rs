@@ -1,0 +1,207 @@
+//! Network identity and state of the board: MAC address, hostname, Ethernet link, IPv4 address.
+
+use core::fmt::{self, Write};
+use core::net::Ipv4Addr;
+
+/// An Ethernet MAC address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacAddress([u8; 6]);
+
+impl MacAddress {
+    pub const fn new(octets: [u8; 6]) -> Self {
+        Self(octets)
+    }
+
+    /// The Ethernet MAC of an ESP32: its factory base MAC with 3 added to the last byte, as in
+    /// ESP-IDF, so the board shows up on the network with the address the chip was assigned.
+    pub fn ethernet_from_base(base: [u8; 6]) -> Self {
+        let mut octets = base;
+        octets[5] = octets[5].wrapping_add(3);
+        Self(octets)
+    }
+
+    pub fn octets(self) -> [u8; 6] {
+        self.0
+    }
+}
+
+impl fmt::Display for MacAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, d, e, g] = self.0;
+        write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")
+    }
+}
+
+/// Longest hostname kept, the limit of the DHCP client.
+pub const HOSTNAME_MAX: usize = 32;
+
+/// The board's hostname, `irdra-xxxxxx`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hostname(heapless::String<HOSTNAME_MAX>);
+
+impl Hostname {
+    /// `irdra-` followed by the last three bytes of the MAC in lowercase hex: unique per board and
+    /// printed on nothing, but readable from the console banner and the DHCP server's lease list.
+    pub fn for_board(mac: MacAddress) -> Self {
+        let [.., d, e, f] = mac.octets();
+        let mut name = heapless::String::new();
+        // 12 characters always fit in HOSTNAME_MAX.
+        let _ = write!(name, "irdra-{d:02x}{e:02x}{f:02x}");
+        Self(name)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Hostname {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Who the board is on the network; fixed from boot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    pub mac: MacAddress,
+    pub hostname: Hostname,
+}
+
+impl Identity {
+    /// Derives the whole identity from the chip's factory base MAC.
+    pub fn from_base_mac(base: [u8; 6]) -> Self {
+        let mac = MacAddress::ethernet_from_base(base);
+        Self { mac, hostname: Hostname::for_board(mac) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Speed {
+    Mbps10,
+    Mbps100,
+}
+
+impl Speed {
+    pub fn mbps(self) -> u16 {
+        match self {
+            Self::Mbps10 => 10,
+            Self::Mbps100 => 100,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Duplex {
+    Half,
+    Full,
+}
+
+/// The Ethernet link as the PHY reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkStatus {
+    Down,
+    Up { speed: Speed, duplex: Duplex },
+}
+
+impl LinkStatus {
+    pub fn is_up(self) -> bool {
+        matches!(self, Self::Up { .. })
+    }
+}
+
+impl fmt::Display for LinkStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Down => f.write_str("down"),
+            Self::Up { speed, duplex } => {
+                let duplex = match duplex {
+                    Duplex::Half => "half",
+                    Duplex::Full => "full",
+                };
+                write!(f, "up, {} Mbit/s {duplex} duplex", speed.mbps())
+            }
+        }
+    }
+}
+
+/// The status to report when the link goes from `previous` to `current`, or `None` if nothing
+/// changed. Every observation of the PHY goes through here, so each change is reported once.
+pub fn link_change(previous: LinkStatus, current: LinkStatus) -> Option<LinkStatus> {
+    (previous != current).then_some(current)
+}
+
+/// The IPv4 configuration obtained from DHCP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv4Config {
+    pub address: Ipv4Addr,
+    pub prefix_len: u8,
+    pub gateway: Option<Ipv4Addr>,
+}
+
+impl fmt::Display for Ipv4Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.address, self.prefix_len)?;
+        match self.gateway {
+            Some(gateway) => write!(f, " via {gateway}"),
+            None => f.write_str(" (no gateway)"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: [u8; 6] = [0x24, 0x0a, 0xc4, 0x12, 0x34, 0x56];
+
+    #[test]
+    fn ethernet_mac_is_base_plus_3() {
+        assert_eq!(MacAddress::ethernet_from_base(BASE).octets(), [0x24, 0x0a, 0xc4, 0x12, 0x34, 0x59]);
+    }
+
+    #[test]
+    fn ethernet_mac_wraps_the_last_byte_only() {
+        let mac = MacAddress::ethernet_from_base([0, 0, 0, 0, 0x01, 0xfe]);
+        assert_eq!(mac.octets(), [0, 0, 0, 0, 0x01, 0x01]);
+    }
+
+    #[test]
+    fn mac_display() {
+        assert_eq!(MacAddress::new(BASE).to_string(), "24:0a:c4:12:34:56");
+    }
+
+    #[test]
+    fn hostname_from_last_three_bytes() {
+        let id = Identity::from_base_mac(BASE);
+        assert_eq!(id.hostname.as_str(), "irdra-123459");
+    }
+
+    #[test]
+    fn link_change_reports_only_transitions() {
+        let up = LinkStatus::Up { speed: Speed::Mbps100, duplex: Duplex::Full };
+        assert_eq!(link_change(LinkStatus::Down, LinkStatus::Down), None);
+        assert_eq!(link_change(LinkStatus::Down, up), Some(up));
+        assert_eq!(link_change(up, up), None);
+        assert_eq!(link_change(up, LinkStatus::Down), Some(LinkStatus::Down));
+        let slower = LinkStatus::Up { speed: Speed::Mbps10, duplex: Duplex::Full };
+        assert_eq!(link_change(up, slower), Some(slower));
+    }
+
+    #[test]
+    fn link_display() {
+        assert_eq!(LinkStatus::Down.to_string(), "down");
+        let up = LinkStatus::Up { speed: Speed::Mbps100, duplex: Duplex::Full };
+        assert_eq!(up.to_string(), "up, 100 Mbit/s full duplex");
+    }
+
+    #[test]
+    fn ipv4_display() {
+        let cfg = Ipv4Config {
+            address: Ipv4Addr::new(192, 168, 1, 50),
+            prefix_len: 24,
+            gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
+        };
+        assert_eq!(cfg.to_string(), "192.168.1.50/24 via 192.168.1.1");
+    }
+}

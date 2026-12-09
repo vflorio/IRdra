@@ -17,9 +17,16 @@ esp-hal                = { version = "~1.2.2", features = ["esp32", "log-04", "u
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32", "log-04"] }
 esp-backtrace          = { version = "0.20.0", features = ["esp32", "panic-handler", "println"] }
 esp-println            = { version = "0.18.0", features = ["esp32", "log-04"] }
+esp-rtos               = { version = "0.4.0", features = ["esp32", "embassy", "log-04"] }
+embassy-executor       = "0.10.0"
+embassy-net            = { version = "0.9.1", features = ["dhcpv4", "dhcpv4-hostname", "log", "medium-ethernet", "proto-ipv4", "tcp"] }
+embassy-sync           = "0.8.0"
+embassy-time           = "0.5.1"
 critical-section       = "1.2.0"
+heapless               = { version = "0.9", default-features = false }
 irdra-core             = { path = "../core" }
 log                    = "0.4.27"
+static_cell            = "2.1.1"
 
 [profile.dev]
 # The default debug profile is too slow and too big for the chip: always optimize.

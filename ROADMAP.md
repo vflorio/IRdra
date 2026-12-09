@@ -21,16 +21,25 @@ Status: `./check.sh` passes; flashing and channel select on the board still to b
 
 The biggest risk: everything else depends on the network, and the esp-hal Ethernet driver is still behind the `unstable` feature.
 
-- [ ] Move the firmware to the embassy executor through `esp-rtos`, with `embassy-time` at 1 MHz ticks.
+- [~] Move the firmware to the embassy executor through `esp-rtos`, with `embassy-time` at 1 MHz ticks.
+  - Done in code, not yet run on the board: esp-rtos 0.4 (the last release on esp-hal 1.2, whose EMAC driver the probe validated; esp-rtos 0.5 needs esp-hal 1.3), embassy-executor 0.10, embassy-net 0.9.
+  - The console is now an async task: line editing and command parsing moved to `core::console`.
 - [x] PHY probe (`src/bin/phy_probe.rs`, `./flash.sh -b phy-probe -m`): the esp-hal 1.2 EMAC driver with `ApllClock` on GPIO17 finds the PHY at address 0, ID `0007:c0f1` (LAN8710A, revision 1), straps MODE 111 (all capable, auto-negotiation).
   - Found on the way: the PHY must be powered (GPIO12) only after the clock is running, because its nRST has no capacitor. The probe does it from its `Phy::init`, which runs inside `Ethernet::new` after the clock is configured; the real firmware does the same.
 - [x] Link up at 100 Mbit/s full duplex and frames received from the network, with the IR circuit wired as in the schematic.
-- [ ] Bring up embassy-net on top of the async driver (`Ethernet::into_async`), reusing the probe's power-sequencing `Phy` wrapper around `GenericPhy`.
+- [~] Bring up embassy-net on top of the async driver (`Ethernet::into_async`), reusing the probe's power-sequencing `Phy` wrapper around `GenericPhy`.
+  - `firmware/src/phy.rs`: `BoardPhy` powers the PHY from `init`, and reads the link at most every 250 ms: `GenericPhy::poll_link` wakes its caller at once, which would have kept the embassy-net runner reading MDIO in a busy loop. The runner is woken by an embassy timer for the next reading instead.
   - Fallback if the esp-hal driver misbehaves under load: the `esp-emac` or `ph-esp32-mac` crates, both bare metal with embassy-net support.
-- [ ] DHCP, with the hostname `irdra-XXXXXX` from the last three bytes of the MAC; log the address on the console.
-- [ ] Minimal HTTP server: a fixed pool of worker tasks, one TCP socket each, a hand-written HTTP/1.1 parser (request line, `Content-Length`, no chunked bodies), `GET /status` returning version, uptime and link state.
+- [~] DHCP, with the hostname `irdra-XXXXXX` from the last three bytes of the MAC; log the address on the console.
+  - MAC and hostname are derived in `core::net::Identity`; the hostname is sent as DHCP option 12. mDNS (so that `irdra-XXXXXX.local` resolves) is still phase 7.
+- [~] Minimal HTTP server: a fixed pool of worker tasks, one TCP socket each, a hand-written HTTP/1.1 parser (request line, `Content-Length`, no chunked bodies), `GET /status` returning version, uptime and link state.
   - How: `picoserve` is the alternative if it fits the pool-of-sockets model and builds on Xtensa; decide after a short try, and prefer the hand-written parser if it adds more than it saves.
-- [ ] Watch the link: log link down and up, keep the stack running across a cable unplug.
+  - Decided: hand-written. `core::http` parses and renders, `core::api` routes and builds the JSON; `api::serve(bytes, snapshot) -> NeedMore | Reply | Abort` is the whole request handling as one pure function, tested on the host. The firmware's 20 workers only read, call it, write and close.
+  - Requests that cannot fit (1 KiB, head and body) are refused with 431 or 413 as soon as that is known; chunked bodies get 501; idle connections are dropped after 10 s.
+- [~] Watch the link: log link down and up, keep the stack running across a cable unplug.
+  - Each PHY reading goes through `core::net::link_change`, so every transition is logged once; `/status` reports the last reading.
+
+Static RAM with 20 workers: about 119 KiB of the 192 KiB of DRAM (80 KiB of worker buffers, 18 KiB of Ethernet DMA), leaving about 73 KiB of stack.
 
 Exit check: `curl http://irdra-XXXXXX.local/status` (or by IP) answers; unplugging and replugging the cable, it answers again within a few seconds; 20 parallel `curl` requests are all served.
 

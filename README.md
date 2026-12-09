@@ -45,17 +45,21 @@ The PHY must be powered **after** the RMII clock is running: its nRST is only pu
 
 ```
 core/       irdra-core: no_std, no hardware, tested on the host with `cargo test`
+  net         board identity (MAC, hostname), link and IPv4 state
+  http        HTTP/1.1 request parsing and response rendering
+  console     line editing and command parsing for the bench console
   code        IR code notation: parse and format `protocol:device[.subdevice]:function`
   signal      Signal model: carrier, intro frame, repeat frame, minimum repeats
   encode      one encoder per protocol: Code → Signal
   decode      one decoder per protocol: captured frames → Code
   capture     frame splitting, repeat detection, carrier estimate
   sched       scheduling policy: lanes, arbitration, toggle state (pure, time passed in)
-  api         JSON request and response types (serde-json-core)
+  api         routes, JSON request and response types (serde-json-core), `serve`: request bytes → reply
 firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol knowledge
   mux         CD74HC4067 select lines
   tx          RMT transmitter: frames out, carrier, timing between frames
   rx          RMT receiver + PCNT: frames in, carrier count
+  phy         LAN8710A power sequencing and paced link polling
   net         Ethernet bring-up, DHCP, HTTP server
   console     serial bench console
 ```
@@ -217,7 +221,16 @@ Initial sizes, to be tuned once memory use is measured:
 ## Firmware
 
 Rust, bare metal on [esp-hal](https://github.com/esp-rs/esp-hal), in [firmware/](firmware/).
-For now it only selects the mux channel: type a number from 0 to 15 on the serial console and it sets S0–S3, keeping SIG low.
+For now it joins the network over DHCP, answers `GET /status`, and selects the mux channel from the serial console: type a number from 0 to 15 and it sets S0–S3, keeping SIG low.
+
+```sh
+curl http://<board address>/status
+# {"version":"0.1.0","uptimeMs":12345,"hostname":"irdra-123459","mac":"24:0a:c4:12:34:59",
+#  "link":{"up":true,"speedMbps":100,"duplex":"full"},
+#  "ipv4":{"address":"192.168.1.50","prefixLen":24,"gateway":"192.168.1.1"}}
+```
+
+The address and hostname are logged on the console when DHCP completes.
 
 ### Setup
 
