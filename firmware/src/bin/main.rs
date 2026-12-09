@@ -18,7 +18,8 @@ use esp_hal::gpio::{Level, Output, OutputConfig};
 use esp_hal::main;
 use esp_hal::uart::{self, Uart};
 use esp_println::{print, println};
-use irdra::{Channel, Mux};
+use irdra::Mux;
+use irdra_core::Channel;
 use log::{info, warn};
 
 esp_bootloader_esp_idf::esp_app_desc!();

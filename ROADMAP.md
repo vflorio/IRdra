@@ -7,13 +7,15 @@ Legend: `[ ]` to do, `[~]` in progress, `[x]` done.
 
 ## Phase 0 — Repository layout
 
-- [ ] Create `core/` (crate `irdra-core`), `no_std`, edition 2024, with its own `rust-toolchain.toml` on stable so `cargo test` runs on the host.
+- [x] Create `core/` (crate `irdra-core`), `no_std`, edition 2024, with its own `rust-toolchain.toml` on stable so `cargo test` runs on the host.
   - How: `core/` is not in a workspace with `firmware/`, because `firmware/.cargo/config.toml` forces the Xtensa target and `build-std`; the firmware depends on it with `irdra-core = { path = "../core" }`.
-  - Dependencies kept to `heapless`, `serde` (no default features) and `serde-json-core`.
-- [ ] Move `Channel` from `firmware/src/lib.rs` to `core/` (it has no hardware in it); `Mux` stays in the firmware.
-- [ ] Add a `check.sh` at the root: `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` in `core/`, `cargo build --release` and clippy in `firmware/`.
+  - Dependencies kept to `heapless`, `serde` (no default features) and `serde-json-core`, added when phase 2 first uses them.
+  - A root `rustfmt.toml` (width 120, `use_small_heuristics = "Max"`) keeps the existing style for both crates.
+- [x] Move `Channel` from `firmware/src/lib.rs` to `core/` (it has no hardware in it); `Mux` stays in the firmware.
+- [x] Add a `check.sh` at the root: `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` in `core/`, `cargo build --release` and clippy in `firmware/`.
 
 Exit check: `./check.sh` passes; the firmware still flashes and selects channels as today.
+Status: `./check.sh` passes; flashing and channel select on the board still to be checked.
 
 ## Phase 1 — Ethernet and the async runtime
 

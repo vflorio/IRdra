@@ -18,6 +18,7 @@ esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32", "log-04"] }
 esp-backtrace          = { version = "0.20.0", features = ["esp32", "panic-handler", "println"] }
 esp-println            = { version = "0.18.0", features = ["esp32", "log-04"] }
 critical-section       = "1.2.0"
+irdra-core             = { path = "../core" }
 log                    = "0.4.27"
 
 [profile.dev]

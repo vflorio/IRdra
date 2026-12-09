@@ -872,8 +872,13 @@ dependencies = [
  "esp-bootloader-esp-idf",
  "esp-hal",
  "esp-println",
+ "irdra-core",
  "log",
 ]
+
+[[package]]
+name = "irdra-core"
+version = "0.1.0"
 
 [[package]]
 name = "itoa"

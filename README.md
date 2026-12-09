@@ -222,8 +222,10 @@ For now it only selects the mux channel: type a number from 0 to 15 on the seria
 ### Setup
 
 The ESP32 is an Xtensa chip and needs the `esp` Rust toolchain, installed by espup through rustup.
+`core/` uses the stable toolchain instead, so its tests run on the host.
 
 ```sh
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # rustup and stable Rust
 cargo install espup espflash --locked
 export PATH="$HOME/.cargo/bin:$PATH"   # add it to your shell profile too
 espup install
@@ -240,6 +242,12 @@ Connect the board over USB, then from `firmware/`:
 ```
 
 The script sources `~/export-esp.sh` on its own.
+
+### Check
+
+```sh
+./check.sh   # from the repository root: fmt, clippy and tests of core/, build and clippy of firmware/
+```
 
 ### Console
 
