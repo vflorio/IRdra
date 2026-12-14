@@ -100,17 +100,24 @@ Status: done, 62 tests in `core/` pass.
 
 ## Phase 3 — Transmitting one key
 
-- [ ] `tx`: RMT TX channel on GPIO4, 4 memory blocks (512 durations), 1 µs ticks, idle level low, carrier modulation on with high and low counts computed from `carrier_hz`, duty and the RMT source clock.
+- [x] `tx`: RMT TX channel on GPIO4, 4 memory blocks (512 durations), 1 µs ticks, idle level low, carrier modulation on with high and low counts computed from `carrier_hz`, duty and the RMT source clock.
   - How: one frame per RMT transmission (`await` its completion), the trailing gap waited on with an embassy `Timer`. Frames over 512 durations are already refused by validation, so no refill or wrap mode is needed.
-- [ ] Check the timing: carrier frequency and duty for 36, 38, 40 and 56 kHz; NEC lead-in 9 ms / 4.5 ms; total NEC frame period 108 ms with dittos; Sony three frames at 45 ms.
+  - Done (`firmware/src/tx.rs`). On the ESP32 the RMT runs from its 80 MHz source clock, divided by 80 per channel for the 1 µs ticks; the carrier is counted in source clock cycles (`signal::carrier_cycles`: 38.4 kHz is 2083 cycles, 687 high). `Frame::pulse_pairs` gives the RMT entries, the last with a zero space, which ends the transmission after the last mark; a test checks that every encoded frame stays within the RMT's 15-bit durations.
+  - The `Transmitter` owns RMT channel 0 and the mux, so the mux only switches while SIG is low. It waits for the end of the previous frame's gap before each frame, so a key never starts inside the gap of the one before, whichever channel it was on.
+  - Its job, signal and RMT entries (`TxMemory`, about 3.5 KiB) live in a static: the job is parsed straight into it (`accept`), so no task future or stack frame carries a 450-byte job or a 2 KiB signal. Clippy counts every formatting temporary of a function towards its frame, so the log lines of the tasks are in small synchronous helpers.
+  - Static RAM is now about 166 KiB (the 33 KiB raw pool is the largest addition), leaving about 29 KiB of stack, down from 73 KiB.
+- [~] Check the timing: carrier frequency and duty for 36, 38, 40 and 56 kHz; NEC lead-in 9 ms / 4.5 ms; total NEC frame period 108 ms with dittos; Sony three frames at 45 ms.
   - No oscilloscope needed. In this phase: a phone camera shows the IR LED flashing (most front cameras do not filter IR), and the TV tells whether the key works.
   - The precise check comes with phase 4: the board's own receivers measure what it sends (the TSOP at 1 µs, the TSMP98000 counting carrier cycles), so the bench loopback of phase 5 is the timing check.
   - Optional, about 10 €: a USB logic analyser (8 channels, 24 MHz, `fx2lafw` firmware, PulseView) on SIG (GPIO4) shows the carrier and every frame exactly, and is worth having for phase 6.
-- [ ] `POST /channels/{n}/send` with a single key and no queue yet (busy → `503`), and the console command `send <channel> <code> [holdMs]`.
-  - Ready in `core/`: the routes (`api::serve` hands back `Served::Send { lane, body }` and `Served::Cancel { lane }`), the request parser (`send::parse_send`), the replies (`reply_sent`, `reply_send_error`, `reply_lane_full`, `reply_cancelled`), `Key::signal` and `Signal::repeats_for(holdMs)`. Until the transmitter exists, the firmware answers both routes with `501`.
+  - So far: the IR LED flashes on a phone camera, and a TV turns on and off with its NEC power key (38.4 kHz) from channel 0, by console and by HTTP. Codes published by the same maker for its models of another region did not work: device codes can differ by region, so a remote's codes are best learned from the remote itself (phase 4).
+- [x] `POST /channels/{n}/send` with no queue yet (busy → `503`), and the console command `send <channel> <code> [holdMs]`.
+  - The whole job is sent, keys `keyDelayMs` apart, by the HTTP worker or the console that holds the transmitter's lock; another request gets `503` (`reply_lane_full`) while it is held. `/cancel` answers `501` until the queue of phase 6.
+  - Checked on the board: `200` with `durationMs` 67 for one NEC key and 1957 for `holdMs: 2000` (intro and 18 dittos); `503` for a request during a held key; `400` for an unknown protocol or field, `404` for channel 16; an rc5 key and a raw key 300 ms apart.
 - [ ] Verify that a held key (`holdMs: 2000`) is seen as held, not as repeated presses, by a real receiver of each protocol family.
 
 Exit check: a real device on a channel reacts to a key of each protocol, short and held.
+Status: NEC works on a TV, short; held keys and the other protocol families wait for devices that use them.
 
 ## Phase 4 — Capturing
 

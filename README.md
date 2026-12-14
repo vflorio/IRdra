@@ -232,16 +232,21 @@ Initial sizes, to be tuned once memory use is measured:
 ## Firmware
 
 Rust, bare metal on [esp-hal](https://github.com/esp-rs/esp-hal), in [firmware/](firmware/).
-For now it joins the network over DHCP, answers `GET /status`, and selects the mux channel from the serial console: type a number from 0 to 15 and it sets S0–S3, keeping SIG low.
+For now it joins the network over DHCP, answers `GET /status`, and transmits keys: `POST /channels/{n}/send` sends a request's keys on channel `n` and replies when they are out.
+There is no queue yet: a request that arrives while another one is transmitting gets `503`, and `/cancel` answers `501`.
 
 ```sh
 curl http://<board address>/status
 # {"version":"0.1.0","uptimeMs":12345,"hostname":"irdra-123459","mac":"24:0a:c4:12:34:59",
 #  "link":{"up":true,"speedMbps":100,"duplex":"full"},
 #  "ipv4":{"address":"192.168.1.50","prefixLen":24,"gateway":"192.168.1.1"}}
+
+curl -X POST http://<board address>/channels/0/send -d '{"id":"power","keys":[{"code":"nec1:4:8"}]}'
+# {"id":"power","ok":true,"waitMs":1,"durationMs":67}
 ```
 
 The address and hostname are logged on the console when DHCP completes.
+On the serial console, a number from 0 to 15 selects that channel on the mux (S0–S3, with SIG low), and `send <channel> <code> [holdMs]` transmits one key.
 
 ### Setup
 

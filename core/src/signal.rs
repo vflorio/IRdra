@@ -44,7 +44,18 @@ impl Frame {
 
     /// From the first mark to the end of the gap.
     pub fn length_us(&self) -> u32 {
-        self.durations.iter().map(|&d| u32::from(d)).sum::<u32>() + self.gap_us
+        self.marks_and_spaces_us() + self.gap_us
+    }
+
+    /// From the first mark to the end of the last one.
+    pub fn marks_and_spaces_us(&self) -> u32 {
+        self.durations.iter().map(|&d| u32::from(d)).sum()
+    }
+
+    /// The frame as the RMT plays it: (mark, space) pairs, one per RMT entry. The last pair's
+    /// space is 0, which ends the transmission right after the last mark.
+    pub fn pulse_pairs(&self) -> impl Iterator<Item = (u16, u16)> + '_ {
+        self.durations.chunks(2).map(|pair| (pair[0], pair.get(1).copied().unwrap_or(0)))
     }
 }
 
@@ -82,6 +93,11 @@ impl Signal {
         self.min_repeats
     }
 
+    /// The carrier's high and low times in cycles of a `source_hz` clock: see [`carrier_cycles`].
+    pub fn carrier_cycles(&self, source_hz: u32) -> (u16, u16) {
+        carrier_cycles(source_hz, self.carrier_hz, self.duty_percent)
+    }
+
     /// A protocol signal, from frames its encoder built. Full-frame protocols pass the intro again
     /// as the repeat.
     pub(crate) fn encoded(carrier_hz: u32, intro: Frame, repeat: Frame, min_repeats: u8) -> Self {
@@ -114,6 +130,16 @@ impl Signal {
         }
         Ok(Self { carrier_hz, duty_percent: DUTY_DEFAULT_PERCENT, intro, repeat, min_repeats: raw.min_repeats })
     }
+}
+
+/// A carrier's high and low times in cycles of a `source_hz` clock: the period rounded to the
+/// nearest cycle, split by the duty cycle, with at least one cycle on each side.
+pub fn carrier_cycles(source_hz: u32, carrier_hz: u32, duty_percent: u8) -> (u16, u16) {
+    let round_div = |a: u32, b: u32| (a + b / 2) / b;
+    let period = round_div(source_hz, carrier_hz.max(1)).max(2);
+    let high = round_div(period * u32::from(duty_percent), 100).clamp(1, period - 1);
+    let cycles = |n: u32| u16::try_from(n).unwrap_or(u16::MAX);
+    (cycles(high), cycles(period - high))
 }
 
 /// A raw key as the API receives it: durations in microseconds, alternating mark and space,
@@ -434,6 +460,29 @@ mod tests {
         assert_eq!(s.intro(), &frame(&[9000, 4500, 560], 40_000));
         assert_eq!(s.repeat(), Some(&frame(&[9000, 2250, 560], 96_000)));
         assert_eq!(Signal::from_raw(&raw(&[560, 70_000], None, 0)).unwrap().repeat(), None);
+    }
+
+    #[test]
+    fn frames_become_rmt_pairs_ending_with_a_zero_space() {
+        let f = frame(&[9000, 4500, 560, 560, 560], 40_000);
+        assert_eq!(f.pulse_pairs().collect::<Vec<_>>(), [(9000, 4500), (560, 560), (560, 0)]);
+        assert_eq!((f.marks_and_spaces_us(), f.length_us()), (15_180, 55_180));
+        // The longest frame fills the RMT memory of the transmitter exactly: 256 entries.
+        let longest = frame(&[560; FRAME_MAX - 1], 1);
+        assert_eq!(longest.pulse_pairs().count(), FRAME_MAX / 2);
+        assert_eq!(longest.pulse_pairs().last(), Some((560, 0)));
+    }
+
+    #[test]
+    fn carrier_cycles_of_the_rmt_clock() {
+        let carrier = |hz| Signal::from_raw(&Raw { carrier_hz: hz, ..raw(&[560, 560], None, 0) }).unwrap();
+        // 80 MHz: 38 kHz is 2105 cycles (38 005 Hz), a third of them high.
+        assert_eq!(carrier(38_000).carrier_cycles(80_000_000), (695, 1410));
+        assert_eq!(carrier(38_400).carrier_cycles(80_000_000), (687, 1396));
+        assert_eq!(carrier(56_000).carrier_cycles(80_000_000), (472, 957));
+        assert_eq!(carrier(20_000).carrier_cycles(80_000_000), (1320, 2680));
+        // A clock too slow for the carrier still gives one cycle each side.
+        assert_eq!(carrier(100_000).carrier_cycles(100_000), (1, 1));
     }
 
     #[test]

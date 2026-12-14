@@ -70,6 +70,8 @@ pub enum HttpError {
     VersionNotSupported,
     /// The response did not fit in the output buffer.
     ResponseTooLarge,
+    /// The board failed to do what the request asked: a bug, not a bad request.
+    Internal(&'static str),
 }
 
 impl HttpError {
@@ -82,14 +84,14 @@ impl HttpError {
             Self::HeadersTooLarge => Status::HeadersTooLarge,
             Self::NotImplemented(_) => Status::NotImplemented,
             Self::VersionNotSupported => Status::VersionNotSupported,
-            Self::ResponseTooLarge => Status::InternalError,
+            Self::ResponseTooLarge | Self::Internal(_) => Status::InternalError,
         }
     }
 
     /// The message put in the error body.
     pub fn message(self) -> &'static str {
         match self {
-            Self::BadRequest(why) | Self::NotImplemented(why) => why,
+            Self::BadRequest(why) | Self::NotImplemented(why) | Self::Internal(why) => why,
             Self::NotFound => "no such resource",
             Self::MethodNotAllowed { .. } => "method not allowed on this resource",
             Self::PayloadTooLarge => "request body too large",

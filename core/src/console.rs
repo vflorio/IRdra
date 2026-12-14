@@ -3,6 +3,8 @@
 use core::fmt;
 
 use crate::channel::{Channel, InvalidChannel};
+use crate::code::{Code, CodeError};
+use crate::key::HOLD_MAX_MS;
 
 /// Longest line the console accepts.
 pub const LINE_MAX: usize = 64;
@@ -47,29 +49,58 @@ impl LineEditor {
 pub enum Command {
     /// A bare channel number: select it on the mux.
     Select(Channel),
+    /// `send <channel> <code> [holdMs]`: transmit one key.
+    Send { lane: Channel, code: Code, hold_ms: u32 },
 }
+
+pub const SEND_USAGE: &str = "send <channel> <code> [holdMs]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandError {
     NotAChannelNumber,
     Channel(InvalidChannel),
+    /// `send` with too few or too many words.
+    SendUsage,
+    Code(CodeError),
+    /// `holdMs` is not a number, or over [`HOLD_MAX_MS`].
+    Hold,
 }
 
 impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotAChannelNumber => write!(f, "expected a channel number 0-{}", Channel::COUNT - 1),
+            Self::NotAChannelNumber => {
+                write!(f, "expected a channel number 0-{}, or {SEND_USAGE}", Channel::COUNT - 1)
+            }
             Self::Channel(e) => e.fmt(f),
+            Self::SendUsage => write!(f, "usage: {SEND_USAGE}"),
+            Self::Code(e) => write!(f, "code: {e}"),
+            Self::Hold => write!(f, "holdMs must be a number of milliseconds up to {HOLD_MAX_MS}"),
         }
     }
 }
 
 pub fn parse_command(line: &str) -> Result<Command, CommandError> {
-    line.trim()
-        .parse::<u8>()
-        .map_err(|_| CommandError::NotAChannelNumber)
-        .and_then(|n| Channel::try_from(n).map_err(CommandError::Channel))
-        .map(Command::Select)
+    let mut words = line.split_whitespace();
+    let mut next = || words.next();
+    match (next(), next(), next(), next(), next()) {
+        (Some("send"), Some(lane), Some(code), hold, None) => {
+            let hold_ms = hold.map_or(Ok(0), hold_ms)?;
+            Ok(Command::Send { lane: channel(lane)?, code: code.parse().map_err(CommandError::Code)?, hold_ms })
+        }
+        (Some("send"), ..) => Err(CommandError::SendUsage),
+        (Some(word), None, ..) => channel(word).map(Command::Select),
+        _ => Err(CommandError::NotAChannelNumber),
+    }
+}
+
+fn hold_ms(word: &str) -> Result<u32, CommandError> {
+    word.parse::<u32>().ok().filter(|&ms| ms <= HOLD_MAX_MS).ok_or(CommandError::Hold)
+}
+
+fn channel(word: &str) -> Result<Channel, CommandError> {
+    let n = word.parse::<u8>().map_err(|_| CommandError::NotAChannelNumber)?;
+    Channel::try_from(n).map_err(CommandError::Channel)
 }
 
 #[cfg(test)]
@@ -115,5 +146,23 @@ mod tests {
         assert_eq!(parse_command("16"), Err(CommandError::Channel(InvalidChannel(16))));
         assert_eq!(parse_command("x"), Err(CommandError::NotAChannelNumber));
         assert_eq!(parse_command("300"), Err(CommandError::NotAChannelNumber));
+        assert_eq!(parse_command("7 8"), Err(CommandError::NotAChannelNumber));
+    }
+
+    #[test]
+    fn send_commands() {
+        let ch0 = Channel::FIRST;
+        let code: Code = "nec1:4:8".parse().unwrap();
+        assert_eq!(parse_command("send 0 nec1:4:8"), Ok(Command::Send { lane: ch0, code, hold_ms: 0 }));
+        assert_eq!(parse_command("  send  0 nec1:4:8  2000 "), Ok(Command::Send { lane: ch0, code, hold_ms: 2000 }));
+        assert_eq!(parse_command("send"), Err(CommandError::SendUsage));
+        assert_eq!(parse_command("send 0"), Err(CommandError::SendUsage));
+        assert_eq!(parse_command("send 0 nec1:0:13 100 x"), Err(CommandError::SendUsage));
+        assert_eq!(parse_command("send 16 nec1:0:13"), Err(CommandError::Channel(InvalidChannel(16))));
+        assert_eq!(parse_command("send x nec1:0:13"), Err(CommandError::NotAChannelNumber));
+        assert_eq!(parse_command("send 0 nec9:0:13"), Err(CommandError::Code(CodeError::UnknownProtocol)));
+        assert_eq!(parse_command("send 0 nec1:0:13 10001"), Err(CommandError::Hold));
+        assert_eq!(parse_command("send 0 nec1:0:13 -5"), Err(CommandError::Hold));
+        assert_eq!(CommandError::SendUsage.to_string(), "usage: send <channel> <code> [holdMs]");
     }
 }

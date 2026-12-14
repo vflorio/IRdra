@@ -216,6 +216,7 @@ fn rca(carrier_hz: u32, d: u32, f: u32) -> Result<Signal, FrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signal::{MARK_MAX_US, SPACE_MAX_US};
 
     fn signal(text: &str, toggle: bool) -> Signal {
         let code: Code = text.parse().unwrap_or_else(|e| panic!("{text}: {e}"));
@@ -414,6 +415,11 @@ mod tests {
                     for frame in [Some(s.intro()), s.repeat()].into_iter().flatten() {
                         assert_eq!(frame.durations().len() % 2, 1, "{code}");
                         assert!(frame.durations().iter().all(|&d| d > 0) && frame.gap_us() > 0, "{code}");
+                        // Within the limits raw keys are held to, so the RMT plays every frame as
+                        // it is: marks up to 20 ms, spaces within one 15-bit RMT entry.
+                        let (marks, spaces): (Vec<_>, Vec<_>) = frame.pulse_pairs().unzip();
+                        assert!(marks.iter().all(|&m| u32::from(m) <= MARK_MAX_US), "{code}");
+                        assert!(spaces.iter().all(|&s| u32::from(s) <= SPACE_MAX_US), "{code}");
                     }
                 }
             }

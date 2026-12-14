@@ -7,5 +7,6 @@
 
 pub mod mux;
 pub mod phy;
+pub mod tx;
 
 pub use mux::Mux;

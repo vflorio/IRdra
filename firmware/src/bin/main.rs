@@ -1,12 +1,14 @@
-//! IRdra firmware: Ethernet with DHCP, the HTTP API, and the serial bench console.
+//! IRdra firmware: Ethernet with DHCP, the HTTP API, the IR transmitter and the serial bench
+//! console.
 //!
 //! Every decision is made in `irdra-core`; the tasks here only move bytes:
 //!
-//! - `console`: UART bytes into the line editor, commands onto the mux;
+//! - `console`: UART bytes into the line editor, commands onto the transmitter;
 //! - `net_runner`: the embassy-net stack over the EMAC;
 //! - `net_watch`: logs the DHCP address as it comes and goes;
 //! - `http_worker`, [`HTTP_WORKERS`] of them: one TCP socket each, request bytes into
-//!   `api::serve`, its reply back out.
+//!   `api::serve`, its reply back out; a send request is transmitted by the worker itself, while
+//!   it holds the transmitter.
 
 #![no_std]
 #![no_main]
@@ -29,18 +31,23 @@ use esp_hal::ethernet::clock::ApllClock;
 use esp_hal::ethernet::{Ethernet, EthernetDmaStorage, RmiiPinBundle};
 use esp_hal::gpio::{Level, Output, OutputConfig};
 use esp_hal::peripherals::Peripherals;
+use esp_hal::rmt::Rmt;
 use esp_hal::rng::Rng;
+use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{self, Uart};
 use esp_println::{print, println};
 use irdra::Mux;
 use irdra::phy::{self, BoardPhy};
-use irdra_core::Channel;
+use irdra::tx::{RawPoolLock, Transmitter, TxError, TxLock, TxMemory};
 use irdra_core::api::{self, Served};
+use irdra_core::console::{Command, CommandError, Edit, Line, LineEditor, SEND_USAGE, parse_command};
 use irdra_core::http::HttpError;
-use irdra_core::console::{Command, Edit, LineEditor, parse_command};
+use irdra_core::key::RawPool;
 use irdra_core::net::{Identity, Ipv4Config};
+use irdra_core::sched::Outcome;
 use irdra_core::status::BoardStatus;
+use irdra_core::{Channel, Code};
 use log::{error, info, warn};
 use static_cell::{ConstStaticCell, StaticCell};
 
@@ -100,20 +107,23 @@ static WORKER_BUFFERS: ConstStaticCell<[WorkerBuffers; HTTP_WORKERS]> = ConstSta
     }; HTTP_WORKERS],
 );
 
+/// The raw frames of the keys accepted and not yet sent (about 33 KiB).
+static RAW_POOL: RawPoolLock = RawPoolLock::new(RawPool::new());
+static TX: StaticCell<TxLock> = StaticCell::new();
+/// The transmitter's job, signal and RMT entries (about 3.5 KiB).
+static TX_MEMORY: ConstStaticCell<TxMemory> = ConstStaticCell::new(TxMemory::new());
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
-    // Owned by main, which never returns.
-    let _sig = boot(spawner, p);
+    boot(spawner, p);
     core::future::pending().await
 }
 
-/// Starts the scheduler, sets up the hardware and spawns every task; returns SIG, held low.
-fn boot(spawner: Spawner, p: Peripherals) -> Output<'static> {
+/// Starts the scheduler, sets up the hardware and spawns every task.
+fn boot(spawner: Spawner, p: Peripherals) {
     esp_rtos::start(TimerGroup::new(p.TIMG0).timer0, p.FROM_CPU_INTR0);
-    // SIG: held low until there is a transmitter, so no IR LED lights up.
-    let sig = Output::new(p.GPIO4, Level::Low, OutputConfig::default());
 
     // UART0 on the USB-serial bridge, same pins and 115200 baud the bootloader uses. Configured
     // before anything is logged: reconfiguring it cuts off whatever is still in its FIFO.
@@ -129,7 +139,13 @@ fn boot(spawner: Spawner, p: Peripherals) -> Output<'static> {
         Output::new(p.GPIO16, Level::Low, out), // S2
         Output::new(p.GPIO13, Level::Low, out), // S3
     );
-    spawner.spawn(console(uart.into_async(), mux).expect("console task"));
+    // SIG (GPIO4) is driven by RMT channel 0, low when idle; R0 pulls it low until then. The RMT
+    // on the ESP32 runs from its 80 MHz source clock, divided per channel.
+    let rmt = Rmt::new(p.RMT, Rate::from_mhz(80)).expect("RMT clock").into_async();
+    let source_hz = rmt.frequency().as_hz();
+    let tx = Transmitter::new(rmt.channel0, p.GPIO4, mux, source_hz, TX_MEMORY.take()).expect("RMT channel 0");
+    let tx = &*TX.init(TxLock::new(tx));
+    spawner.spawn(console(uart.into_async(), tx).expect("console task"));
 
     let phy = BoardPhy::new(Output::new(p.GPIO12, Level::Low, out));
     let pins = RmiiPinBundle {
@@ -144,11 +160,10 @@ fn boot(spawner: Spawner, p: Peripherals) -> Output<'static> {
         mdio: p.GPIO18,
     };
     match Ethernet::new(p.ETH, DMA_STORAGE.take(), identity.mac.octets(), phy, pins) {
-        Ok(eth) => start_network(spawner, eth.into_async(), identity),
+        Ok(eth) => start_network(spawner, eth.into_async(), identity, tx),
         // The console still works without the network, for bench checks.
         Err(e) => error!("Ethernet init failed, running without network: {e:?}"),
     }
-    sig
 }
 
 /// The chip's factory base MAC, from which the Ethernet MAC and the hostname are derived.
@@ -158,7 +173,7 @@ fn base_mac() -> [u8; 6] {
     mac
 }
 
-fn start_network(spawner: Spawner, eth: Eth, identity: &'static Identity) {
+fn start_network(spawner: Spawner, eth: Eth, identity: &'static Identity, tx: &'static TxLock) {
     let mut dhcp = DhcpConfig::default();
     dhcp.hostname = heapless::String::try_from(identity.hostname.as_str()).ok();
     let rng = Rng::new();
@@ -168,7 +183,7 @@ fn start_network(spawner: Spawner, eth: Eth, identity: &'static Identity) {
     spawner.spawn(net_runner(runner).expect("net runner task"));
     spawner.spawn(net_watch(stack).expect("net watch task"));
     for buffers in WORKER_BUFFERS.take() {
-        spawner.spawn(http_worker(stack, identity, buffers).expect("HTTP worker task"));
+        spawner.spawn(http_worker(stack, identity, tx, buffers).expect("HTTP worker task"));
     }
 }
 
@@ -205,20 +220,35 @@ fn board_status(stack: Stack, identity: &Identity) -> BoardStatus<'_> {
 }
 
 #[embassy_executor::task(pool_size = HTTP_WORKERS)]
-async fn http_worker(stack: Stack, identity: &'static Identity, buffers: &'static mut WorkerBuffers) -> ! {
-    let WorkerBuffers { rx, tx, request, response } = buffers;
+async fn http_worker(
+    stack: Stack,
+    identity: &'static Identity,
+    tx: &'static TxLock,
+    buffers: &'static mut WorkerBuffers,
+) -> ! {
+    let WorkerBuffers { rx, tx: tx_buffer, request, response } = buffers;
     loop {
-        let mut socket = TcpSocket::new(stack, rx, tx);
+        let mut socket = TcpSocket::new(stack, rx, tx_buffer);
         socket.set_timeout(Some(HTTP_TIMEOUT));
         if let Err(e) = socket.accept(HTTP_PORT).await {
-            warn!("HTTP accept failed: {e:?}");
+            log_accept_failed(e);
             continue;
         }
-        if let Err(e) = exchange(&mut socket, request, response, || board_status(stack, identity)).await {
-            info!("HTTP connection dropped: {e:?}");
+        if let Err(e) = exchange(&mut socket, request, response, tx, || board_status(stack, identity)).await {
+            log_dropped(e);
         }
         hang_up(&mut socket).await;
     }
+}
+
+// The logging is kept out of the tasks: each log line's formatting temporaries count towards the
+// stack frame of the function it is written in.
+fn log_accept_failed(e: tcp::AcceptError) {
+    warn!("HTTP accept failed: {e:?}");
+}
+
+fn log_dropped(e: ConnError) {
+    info!("HTTP connection dropped: {e:?}");
 }
 
 /// Reads one request and writes its reply; all the deciding is done by `api::serve`.
@@ -226,6 +256,7 @@ async fn exchange<'a>(
     socket: &mut TcpSocket<'_>,
     request: &mut [u8],
     response: &mut [u8],
+    tx: &TxLock,
     board: impl Fn() -> BoardStatus<'a>,
 ) -> Result<(), ConnError> {
     let mut len = 0;
@@ -237,9 +268,9 @@ async fn exchange<'a>(
         }
         len += n;
         let served = match api::serve(&request[..len], request.len(), &board(), response) {
-            // No transmitter until phase 3.
-            Served::Send { .. } | Served::Cancel { .. } => {
-                api::reply_error(HttpError::NotImplemented("transmitter not available yet"), response)
+            Served::Send { lane, body } => send(tx, lane, body, response).await,
+            Served::Cancel { .. } => {
+                api::reply_error(HttpError::NotImplemented("cancel comes with the queue of phase 6"), response)
             }
             served => served,
         };
@@ -247,6 +278,34 @@ async fn exchange<'a>(
             Served::NeedMore => {}
             Served::Reply(n) => return write_all(socket, &response[..n]).await.map_err(ConnError::Tcp),
             Served::Abort | Served::Send { .. } | Served::Cancel { .. } => return Ok(()),
+        }
+    }
+}
+
+/// Serves `POST /channels/{lane}/send`: parses the body into a job and transmits it, replying
+/// once it is over. No queue until phase 6: `503` while the transmitter is taken.
+async fn send(tx: &TxLock, lane: Channel, body: &[u8], response: &mut [u8]) -> Served<'static> {
+    let Ok(mut tx) = tx.try_lock() else { return api::reply_lane_full(response) };
+    let id = match tx.accept(body, &mut *RAW_POOL.lock().await) {
+        Ok(id) => id,
+        Err(e) => return api::reply_send_error(&e, response),
+    };
+    let sent = tx.run_job(lane, &RAW_POOL).await;
+    reply_sent(lane, id.as_deref(), sent, response)
+}
+
+fn reply_sent(lane: Channel, id: Option<&str>, sent: Result<Outcome, TxError>, response: &mut [u8]) -> Served<'static> {
+    match sent {
+        Ok(outcome) => {
+            if let Outcome::Sent { wait_us, duration_us } = outcome {
+                let ms = |us: u64| us / 1000;
+                info!("sent {} on {lane}: waited {} ms, took {} ms", id.unwrap_or("-"), ms(wait_us), ms(duration_us));
+            }
+            api::reply_sent(id, outcome, response)
+        }
+        Err(e) => {
+            error!("send on {lane} failed: {e:?}");
+            api::reply_error(HttpError::Internal("transmission failed, see the board's log"), response)
         }
     }
 }
@@ -283,10 +342,8 @@ async fn hang_up(socket: &mut TcpSocket<'_>) {
 }
 
 #[embassy_executor::task]
-async fn console(mut uart: Uart<'static, Async>, mut mux: Mux<'static>) -> ! {
-    println!("Type a channel 0-{} and press Enter.", Channel::COUNT - 1);
-    info!("selected {}", mux.current());
-
+async fn console(mut uart: Uart<'static, Async>, tx: &'static TxLock) -> ! {
+    greet(tx.lock().await.selected());
     let mut editor = LineEditor::default();
     let mut bytes = [0u8; 16];
     loop {
@@ -299,26 +356,65 @@ async fn console(mut uart: Uart<'static, Async>, mut mux: Mux<'static>) -> ! {
             }
         };
         for &byte in &bytes[..n] {
-            match editor.feed(byte) {
-                Edit::Echo(b) => print!("{}", char::from(b)),
-                Edit::Erase => print!("\x08 \x08"),
-                Edit::Newline => println!(),
-                Edit::Submit(line) => {
-                    println!();
-                    run(&line, &mut mux);
-                }
-                Edit::Ignore => {}
+            if let Some(line) = echo(editor.feed(byte)) {
+                run(&line, tx).await;
             }
         }
     }
 }
 
-fn run(line: &str, mux: &mut Mux<'_>) {
+// As for the HTTP workers, the printing is kept out of the async functions.
+fn greet(selected: Channel) {
+    println!("Type a channel 0-{} to select it, or {SEND_USAGE}, and press Enter.", Channel::COUNT - 1);
+    info!("selected {selected}");
+}
+
+/// Shows a typed byte on the terminal; returns the line when Enter submits it.
+fn echo(edit: Edit) -> Option<Line> {
+    match edit {
+        Edit::Echo(b) => print!("{}", char::from(b)),
+        Edit::Erase => print!("\x08 \x08"),
+        Edit::Newline => println!(),
+        Edit::Submit(line) => {
+            println!();
+            return Some(line);
+        }
+        Edit::Ignore => {}
+    }
+    None
+}
+
+/// Runs a console command; a send waits for the transmitter, if an HTTP request holds it.
+async fn run(line: &str, tx: &TxLock) {
     match parse_command(line) {
         Ok(Command::Select(ch)) => {
-            mux.select(ch);
-            info!("selected {ch}");
+            tx.lock().await.select(ch);
+            log_selected(ch);
         }
-        Err(e) => warn!("{line:?}: {e}"),
+        Ok(Command::Send { lane, code, hold_ms }) => {
+            let mut tx = tx.lock().await;
+            tx.accept_key(code, hold_ms);
+            let sent = tx.run_job(lane, &RAW_POOL).await;
+            log_console_send(lane, code, hold_ms, sent);
+        }
+        Err(e) => log_command_error(line, e),
     }
+}
+
+fn log_selected(ch: Channel) {
+    info!("selected {ch}");
+}
+
+fn log_console_send(lane: Channel, code: Code, hold_ms: u32, sent: Result<Outcome, TxError>) {
+    match sent {
+        Ok(Outcome::Sent { duration_us, .. }) => {
+            info!("sent {code} on {lane}, held {hold_ms} ms: {} ms of frames", duration_us / 1000);
+        }
+        Ok(Outcome::Cancelled) => warn!("send of {code} on {lane} cancelled"),
+        Err(e) => error!("send of {code} on {lane} failed: {e:?}"),
+    }
+}
+
+fn log_command_error(line: &str, e: CommandError) {
+    warn!("{line:?}: {e}");
 }
