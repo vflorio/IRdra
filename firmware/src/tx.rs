@@ -8,6 +8,9 @@
 //! Until the scheduler of phase 6, a job is sent by whoever holds the transmitter's lock: the
 //! console waits for it, the HTTP workers answer `503` when it is taken.
 
+use core::cell::Cell;
+
+use embassy_sync::blocking_mutex::Mutex as BlockingMutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, Timer};
@@ -184,15 +187,33 @@ impl Transmitter {
 
         let repeats = signal.repeats_for(key.hold_ms.saturating_mul(1000));
         let first = play(rmt, pulses, signal.intro(), free_at).await?;
-        let mut last = (first, signal.intro());
+        let mut end = marks_end(first, signal.intro());
+        transmitted(first, end);
         if let Some(repeat) = signal.repeat() {
             for _ in 0..repeats {
-                last = (play(rmt, pulses, repeat, free_at).await?, repeat);
+                end = marks_end(play(rmt, pulses, repeat, free_at).await?, repeat);
+                transmitted(first, end);
             }
         }
-        let (start, frame) = last;
-        Ok((first, start + Duration::from_micros(frame.marks_and_spaces_us().into())))
+        Ok((first, end))
     }
+}
+
+/// The last key transmitted, from the start of its first frame to the end of its last mark
+/// played so far, in microseconds since boot: a capture overlapping it may be the board's own.
+static TRANSMITTED: BlockingMutex<CriticalSectionRawMutex, Cell<(u64, u64)>> = BlockingMutex::new(Cell::new((0, 0)));
+
+/// The time span of the last key transmitted, for the learner's `duringTx`.
+pub fn last_transmission() -> (u64, u64) {
+    TRANSMITTED.lock(Cell::get)
+}
+
+fn transmitted(from: Instant, until: Instant) {
+    TRANSMITTED.lock(|t| t.set((from.as_micros(), until.as_micros())));
+}
+
+fn marks_end(start: Instant, frame: &Frame) -> Instant {
+    start + Duration::from_micros(frame.marks_and_spaces_us().into())
 }
 
 /// Builds the key's signal in the static slot.

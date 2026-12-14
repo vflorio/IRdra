@@ -121,19 +121,32 @@ Status: NEC works on a TV, short; held keys and the other protocol families wait
 
 ## Phase 4 — Capturing
 
-- [ ] `rx`: RMT RX channel on GPIO5 (inverted: the TSOP output is active low), 4 memory blocks, 1 µs ticks, glitch filter at the maximum (~3 µs), idle threshold 15 ms; re-arm immediately after each burst. A burst may hold several frames (RCA's gap is 7.4 ms): `capture` splits them at spaces of 6 ms or more, so the threshold may be anything from 6 ms up.
-- [ ] PCNT unit on GPIO14 counting the TSMP98000 carrier pulses; read and clear it at the end of each frame; `carrier = pulses / total mark time`.
+- [x] `rx`: RMT RX channel on GPIO5 (inverted: the TSOP output is active low), 4 memory blocks, 1 µs ticks, glitch filter at the maximum (~3 µs), idle threshold 15 ms; re-arm immediately after each burst. A burst may hold several frames (RCA's gap is 7.4 ms): `capture` splits them at spaces of 6 ms or more, so the threshold may be anything from 6 ms up.
+  - Done (`firmware/src/rx.rs`), on RMT channel 4, whose 4 blocks follow the transmitter's. The ESP32 cannot refill an RMT receiver, so a burst over 256 entries is dropped and logged.
+  - The receiver task never waits for the learner: it copies each burst into one of 4 shared buffers, queues its index and re-arms; the learner (`firmware/src/learn.rs`) owns the grouper and gives each buffer back. A burst that finds no free buffer is dropped and logged.
+- [x] PCNT unit on GPIO14 counting the TSMP98000 carrier pulses; read and clear it at the end of each frame; `carrier = pulses / total mark time`.
   - How to validate: transmit known carriers (36, 38, 40, 56, 58 kHz) from one of the board's own channels at the receivers and compare. If the estimate is off by more than about 2 %, because the TSOP envelope is stretched or shortened by tens of microseconds per mark, switch to measuring the period directly: a second RMT RX channel on GPIO14 at 80 MHz resolution with one memory block records the first few dozen carrier cycles of the frame (the TX and TSOP channels then get 3 and 4 blocks).
+  - Validated with the channel 0 LED at about 15 cm from the receivers, read and cleared per burst: 36 kHz +0.04 %, 38 kHz −1.0 to −1.3 %, 40 kHz −1.0 %. Within 2 % without correction, so `MARK_EXCESS_US` stays 0 and no second RMT channel is needed for 36–40 kHz.
+  - At 48, 56 and 58 kHz the TSOP38238 does not follow: its output breaks into marks of tens of microseconds, so neither the frame nor the carrier comes out. See the open question on 56–58 kHz remotes.
 - [x] `capture` in `core/`: group frames into a key press (ends after 250 ms of silence); split intro and repeats; recognise a ditto (a short frame that differs from the intro) versus full-frame repeats.
-  - Done (`core/src/capture.rs`). A `Grouper` takes each burst with its start time and carrier pulse count, and returns a `Press` when a later burst or a `poll` finds 250 ms of silence (`deadline_us` says when to poll). The press keeps the intro, the first repeat frame, the number of repeats and the measured gaps; frames of fewer than two marks are dropped as noise, and a later frame unlike the first repeat marks the press `irregular`.
+  - Done (`core/src/capture.rs`). A `Grouper` takes each burst with its start time and carrier pulse count, and ends a `Press` when a later burst or a `poll` finds 250 ms of silence (`deadline_us` says when to poll). The press keeps the intro, the first repeat frame, the number of repeats and the measured gaps; frames of fewer than two marks are dropped as noise, and a later frame unlike the first repeat marks the press `irregular`.
+  - A press is about 2 KiB: the grouper keeps the one it ended and lends it out (`push` and `poll` return `Option<&Press>`, `ended()` gives it again), so the firmware never copies a press onto a stack.
   - Gaps not measured are filled in: 50 ms after a lone frame; after a single repeat, the gap that keeps the intro's period (exact for NEC dittos).
-  - Carrier: pulses over the total mark time, with the receiver's mark excess as a parameter, since the TSOP marks are longer than the real ones (about 15 % low uncorrected with 100 µs of excess). The bench check below decides whether a fixed correction is enough. Meanwhile the decoder's `rca`/`rca38` threshold is at 45 kHz, so that the low error cannot flip it.
-- [ ] `POST /learn` returning the raw capture, and the console command `learn`.
-  - Ready in `core/`: `capture::Report::new(press, during_tx)` estimates the carrier and decodes the press, and `api::capture_json` renders it. Its `raw` member parses back with `send::parse_send` to the very frames captured (tested). The JSON of the largest capture is up to 6.5 KiB (`CAPTURE_JSON_MAX`): render it once in the learner, into a shared buffer that every subscriber reads.
-  - `MARK_EXCESS_US`, the correction of the carrier estimate, is 0 until the bench measures the TSOP's mark excess.
-- [ ] Flag captures overlapping a transmission of the board (`duringTx`): the transmitter publishes a "busy until" timestamp that the learner compares with the capture times. `Press::overlaps(from, until)` is ready in `core/`.
+  - Carrier: pulses over the total mark time, with the receiver's mark excess as a parameter, since the TSOP marks are longer than the real ones. Meanwhile the decoder's `rca`/`rca38` threshold is at 45 kHz, so that the low error cannot flip it.
+- [x] `POST /learn` returning the raw capture, and the console command `learn`.
+  - Every press is decoded, logged on the console in one line, and rendered once into a shared 6.5 KiB buffer with a sequence number. `POST /learn?timeoutMs=` (default 10 000, at most 60 000) waits for the next press and sends the head, then the JSON in pieces copied from the buffer, since it can be larger than a worker's 1 KiB response buffer; `200 {"ok": false, "error": "no key press within … ms"}` on timeout. The console's `learn` waits 30 s and prints the JSON.
+- [x] Flag captures overlapping a transmission of the board (`duringTx`): the transmitter publishes the span of the last key it sent, from its first frame to its last mark, and the learner checks it with `Press::overlaps`.
 
 Exit check: a key pressed on a remote comes back with intro, repeats and a carrier within 2 % of the real one; replaying the capture as a raw key works on the device.
+Status: checked on the board, except the replay on a device:
+- A TV remote's keys decode, NEC at about 37.7 kHz: most keys repeat with dittos (`nec1`), its volume keys repeat the whole frame (`nec2`), which the decoder tells apart.
+- Loopback: codes sent by the board come back decoded as sent, flagged `duringTx`, with the carrier above. A held key captured from the remote, replayed as a raw key, comes back with the same code and repeat count and every duration within 34 µs.
+- Still to do: replay a captured key on the TV itself (the only IR LED was aimed at the receivers for the loopback).
+
+Found on the way, both in the phase 1 network code, invisible until a reply grew past a few hundred bytes or a request lasted more than 10 s:
+- Frames of about 500 bytes and more never left the board. esp-hal asks the EMAC to insert the TCP and IP checksums (smoltcp computes none), and the EMAC skips the insertion when the frame does not fit in its TX FIFO, so the frame goes out with a wrong checksum and every retransmission is dropped too. `firmware/src/net.rs` wraps the driver so that smoltcp computes the outgoing checksums; the EMAC still verifies the incoming ones.
+- smoltcp aborts a connection once its timeout passes without a packet from the client, whether or not data waits to be acknowledged, despite its documentation. The socket timeout is now off while the board works on a request (a long job, a learn waiting for a key) and back on while the reply is written.
+- The 80 KiB of HTTP worker buffers moved to `dram2`, the 96 KiB the bootloader leaves free (`#[ram(reclaimed)]`, zeroed at boot): about 91 KiB of stack now, with the receiver and learner statics added.
 
 ## Phase 5 — Decoding and the learning workflow
 
@@ -196,6 +209,5 @@ Exit check: the load check passes, and a single sequence sent alone is timed exa
 
 ## Open questions
 
-- Whether the PCNT carrier estimate is accurate enough, or the second RMT channel on GPIO14 is needed (phase 4).
-- Whether the TSOP38238 reaches far enough on 56–58 kHz remotes; if not, the envelope can be rebuilt from the TSMP98000 carrier pulses instead (merge pulses closer than two carrier periods), at the cost of the second RMT channel above.
+- 56–58 kHz remotes: the TSOP38238 does not follow them even at 15 cm (phase 4), so their envelope has to be rebuilt from the TSMP98000 carrier pulses (merge pulses closer than two carrier periods), with a second RMT channel on GPIO14.
 - Whether 20 concurrent sockets fit in RAM next to the RMT and raw pools, or the limits in the README have to shrink.

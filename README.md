@@ -232,7 +232,7 @@ Initial sizes, to be tuned once memory use is measured:
 ## Firmware
 
 Rust, bare metal on [esp-hal](https://github.com/esp-rs/esp-hal), in [firmware/](firmware/).
-For now it joins the network over DHCP, answers `GET /status`, and transmits keys: `POST /channels/{n}/send` sends a request's keys on channel `n` and replies when they are out.
+For now it joins the network over DHCP, answers `GET /status`, transmits keys and captures them: `POST /channels/{n}/send` sends a request's keys on channel `n` and replies when they are out, and `POST /learn` replies with the next key press the receivers see.
 There is no queue yet: a request that arrives while another one is transmitting gets `503`, and `/cancel` answers `501`.
 
 ```sh
@@ -246,7 +246,8 @@ curl -X POST http://<board address>/channels/0/send -d '{"id":"power","keys":[{"
 ```
 
 The address and hostname are logged on the console when DHCP completes.
-On the serial console, a number from 0 to 15 selects that channel on the mux (S0–S3, with SIG low), and `send <channel> <code> [holdMs]` transmits one key.
+On the serial console, a number from 0 to 15 selects that channel on the mux (S0–S3, with SIG low), `send <channel> <code> [holdMs]` transmits one key, and `learn` prints the next key press in full.
+Every key press the receivers see is also logged on the console in one line, with its decoded code and carrier.
 
 ### Setup
 

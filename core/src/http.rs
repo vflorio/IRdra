@@ -245,20 +245,29 @@ pub struct Response<'a> {
 
 /// Writes `response`, head and body, into `out`; returns the number of bytes written.
 pub fn render(response: &Response<'_>, out: &mut [u8]) -> Result<usize, HttpError> {
+    let head = render_head(response.status, response.allow, response.body.len(), out)?;
+    let body = out.get_mut(head..head + response.body.len()).ok_or(HttpError::ResponseTooLarge)?;
+    body.copy_from_slice(response.body);
+    Ok(head + response.body.len())
+}
+
+/// Writes the head of a response whose JSON body of `body_len` bytes is sent separately, for
+/// bodies larger than `out`; returns the number of bytes written.
+pub fn render_head(
+    status: Status,
+    allow: Option<&'static str>,
+    body_len: usize,
+    out: &mut [u8],
+) -> Result<usize, HttpError> {
     let mut w = SliceWriter::new(out);
-    write!(w, "HTTP/1.1 {} {}\r\n", response.status.code(), response.status.reason())
-        .and_then(|()| match response.allow {
+    write!(w, "HTTP/1.1 {} {}\r\n", status.code(), status.reason())
+        .and_then(|()| match allow {
             Some(allow) => write!(w, "Allow: {allow}\r\n"),
             None => Ok(()),
         })
         .and_then(|()| {
-            write!(
-                w,
-                "Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                response.body.len()
-            )
+            write!(w, "Content-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n")
         })
-        .and_then(|()| w.write_bytes(response.body))
         .map_err(|_| HttpError::ResponseTooLarge)?;
     Ok(w.len())
 }

@@ -51,6 +51,8 @@ pub enum Command {
     Select(Channel),
     /// `send <channel> <code> [holdMs]`: transmit one key.
     Send { lane: Channel, code: Code, hold_ms: u32 },
+    /// `learn`: show the next key press the receivers see, in full.
+    Learn,
 }
 
 pub const SEND_USAGE: &str = "send <channel> <code> [holdMs]";
@@ -70,7 +72,7 @@ impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAChannelNumber => {
-                write!(f, "expected a channel number 0-{}, or {SEND_USAGE}", Channel::COUNT - 1)
+                write!(f, "expected a channel number 0-{}, {SEND_USAGE}, or learn", Channel::COUNT - 1)
             }
             Self::Channel(e) => e.fmt(f),
             Self::SendUsage => write!(f, "usage: {SEND_USAGE}"),
@@ -89,6 +91,7 @@ pub fn parse_command(line: &str) -> Result<Command, CommandError> {
             Ok(Command::Send { lane: channel(lane)?, code: code.parse().map_err(CommandError::Code)?, hold_ms })
         }
         (Some("send"), ..) => Err(CommandError::SendUsage),
+        (Some("learn"), None, ..) => Ok(Command::Learn),
         (Some(word), None, ..) => channel(word).map(Command::Select),
         _ => Err(CommandError::NotAChannelNumber),
     }
@@ -147,6 +150,12 @@ mod tests {
         assert_eq!(parse_command("x"), Err(CommandError::NotAChannelNumber));
         assert_eq!(parse_command("300"), Err(CommandError::NotAChannelNumber));
         assert_eq!(parse_command("7 8"), Err(CommandError::NotAChannelNumber));
+    }
+
+    #[test]
+    fn learn_command() {
+        assert_eq!(parse_command(" learn "), Ok(Command::Learn));
+        assert_eq!(parse_command("learn 3"), Err(CommandError::NotAChannelNumber));
     }
 
     #[test]

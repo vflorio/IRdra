@@ -233,23 +233,28 @@ impl<'a> Report<'a> {
 }
 
 /// Gathers frames into key presses.
+///
+/// A press is about 2 KiB, so the grouper keeps the one it ended and lends it out, rather than
+/// returning it by value: on the board, the grouper lives in a static and no press is ever copied
+/// onto a stack.
 #[derive(Clone, Debug, Default)]
 pub struct Grouper {
     press: Option<Press>,
+    ended: Option<Press>,
 }
 
 impl Grouper {
     pub const fn new() -> Self {
-        Self { press: None }
+        Self { press: None, ended: None }
     }
 
     /// Adds a burst; returns the press it ended, if it came after [`PRESS_SILENCE_US`] of silence.
     ///
     /// Frames of fewer than two marks are taken as noise and dropped, and so are bursts that start
     /// before the end of the previous one (the clock of the caller went backwards).
-    pub fn push(&mut self, burst: &Burst<'_>) -> Option<Press> {
+    pub fn push(&mut self, burst: &Burst<'_>) -> Option<&Press> {
         let durations = marks_and_spaces(burst.durations);
-        let ended = self.poll(burst.start_us);
+        let ended = self.end_if_silent(burst.start_us);
         let mut kept = false;
         for (offset, frame) in frames(durations) {
             let start_us = burst.start_us + u64::from(offset);
@@ -268,12 +273,26 @@ impl Grouper {
         if kept {
             self.press.as_mut().into_iter().for_each(|p| p.count_carrier(durations, burst.carrier_pulses));
         }
-        ended
+        if ended { self.ended.as_ref() } else { None }
     }
 
     /// Returns the press in progress if it has been silent for [`PRESS_SILENCE_US`] at `now_us`.
-    pub fn poll(&mut self, now_us: u64) -> Option<Press> {
-        self.press.take_if(|press| now_us.saturating_sub(press.end_us) >= PRESS_SILENCE_US)
+    pub fn poll(&mut self, now_us: u64) -> Option<&Press> {
+        if self.end_if_silent(now_us) { self.ended.as_ref() } else { None }
+    }
+
+    /// Moves the press in progress to `ended` if it has been silent long enough.
+    fn end_if_silent(&mut self, now_us: u64) -> bool {
+        let silent = self.press.as_ref().is_some_and(|press| now_us.saturating_sub(press.end_us) >= PRESS_SILENCE_US);
+        if silent {
+            self.ended = self.press.take();
+        }
+        silent
+    }
+
+    /// The last press that ended, as [`Grouper::push`] or [`Grouper::poll`] returned it.
+    pub fn ended(&self) -> Option<&Press> {
+        self.ended.as_ref()
     }
 
     /// When to call [`Grouper::poll`] next: `None` while no press is in progress.
@@ -364,7 +383,7 @@ mod tests {
         let mut presses = heapless::Vec::new();
         for (start_us, durations, carrier_pulses) in bursts {
             let burst = Burst { start_us: *start_us, durations, carrier_pulses: *carrier_pulses };
-            if let Some(press) = grouper.push(&burst) {
+            if let Some(press) = grouper.push(&burst).cloned() {
                 presses.push(press).unwrap();
             }
         }
@@ -376,7 +395,8 @@ mod tests {
         assert!(presses.is_empty());
         let deadline = grouper.deadline_us().unwrap();
         assert_eq!(grouper.poll(deadline - 1), None);
-        let press = grouper.poll(deadline).unwrap();
+        let press = grouper.poll(deadline).cloned().unwrap();
+        assert_eq!(grouper.ended(), Some(&press));
         assert_eq!(grouper.deadline_us(), None);
         press
     }
@@ -436,7 +456,7 @@ mod tests {
         let (mut grouper, presses) = group(&bursts);
         assert_eq!(presses.len(), 1);
         assert_eq!(presses[0].repeats(), 1);
-        let last = grouper.poll(u64::MAX).unwrap();
+        let last = grouper.poll(u64::MAX).cloned().unwrap();
         assert_eq!(last.start_us(), second);
         assert_eq!(last.repeats(), 0);
     }

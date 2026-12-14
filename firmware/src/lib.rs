@@ -5,8 +5,11 @@
 
 #![no_std]
 
+pub mod learn;
 pub mod mux;
+pub mod net;
 pub mod phy;
+pub mod rx;
 pub mod tx;
 
 pub use mux::Mux;

@@ -18,12 +18,17 @@ use crate::status::BoardStatus;
 /// Largest JSON body the board produces.
 pub const BODY_MAX: usize = 512;
 
+/// How long `POST /learn` waits for a key press when the request does not say, and at most.
+pub const LEARN_TIMEOUT_DEFAULT_MS: u32 = 10_000;
+pub const LEARN_TIMEOUT_MAX_MS: u32 = 60_000;
+
 /// What the board can do for a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
     Status,
     Send(Channel),
     Cancel(Channel),
+    Learn { timeout_ms: u32 },
 }
 
 /// Maps a request to the route that serves it.
@@ -35,12 +40,23 @@ pub fn route(request: &Request<'_>) -> Result<Route, HttpError> {
     match (request.path, request.method) {
         ("/status", Method::Get) => Ok(Route::Status),
         ("/status", _) => Err(HttpError::MethodNotAllowed { allow: "GET" }),
+        ("/learn", _) => post(Route::Learn { timeout_ms: learn_timeout(request.query)? }),
         (path, _) => match channel_action(path).ok_or(HttpError::NotFound)? {
             (lane, "send") => post(Route::Send(lane)),
             (lane, "cancel") => post(Route::Cancel(lane)),
             _ => Err(HttpError::NotFound),
         },
     }
+}
+
+/// The `timeoutMs` of `/learn?timeoutMs=…`, the only query parameter the board takes.
+fn learn_timeout(query: Option<&str>) -> Result<u32, HttpError> {
+    let Some(query) = query.filter(|q| !q.is_empty()) else { return Ok(LEARN_TIMEOUT_DEFAULT_MS) };
+    let ms = query.strip_prefix("timeoutMs=").ok_or(HttpError::BadRequest("the only query parameter is timeoutMs"))?;
+    ms.parse::<u32>()
+        .ok()
+        .filter(|ms| (1..=LEARN_TIMEOUT_MAX_MS).contains(ms))
+        .ok_or(HttpError::BadRequest("timeoutMs must be a number of milliseconds from 1 to 60000"))
 }
 
 /// `/channels/{n}/{action}`, with `n` a channel number.
@@ -64,6 +80,9 @@ pub enum Served<'a> {
     Send { lane: Channel, body: &'a [u8] },
     /// Cancel the lane's jobs and reply with [`reply_cancelled`].
     Cancel { lane: Channel },
+    /// Wait up to `timeout_ms` for the next key press; send it with [`capture_head`] and its
+    /// [`capture_json`], or reply with [`reply_no_capture`].
+    Learn { timeout_ms: u32 },
 }
 
 /// Serves the bytes `received` so far on a connection, out of a receive buffer of `capacity`
@@ -78,6 +97,7 @@ pub fn serve<'a>(received: &'a [u8], capacity: usize, board: &BoardStatus<'_>, o
         Ok(Route::Status) => reply(Status::Ok, &StatusBody::from(board), out),
         Ok(Route::Send(lane)) => Served::Send { lane, body: request.body },
         Ok(Route::Cancel(lane)) => Served::Cancel { lane },
+        Ok(Route::Learn { timeout_ms }) => Served::Learn { timeout_ms },
         Err(error) => reply_error(error, out),
     }
 }
@@ -141,6 +161,18 @@ fn render_error(error: HttpError, out: &mut [u8]) -> Result<usize, HttpError> {
 
 fn to_json(value: &impl Serialize, buf: &mut [u8]) -> Result<usize, HttpError> {
     serde_json_core::to_slice(value, buf).map_err(|_| HttpError::ResponseTooLarge)
+}
+
+/// The head of the reply to `/learn`: a capture of `len` bytes follows, sent from the buffer it
+/// was rendered into, since it can be larger than a worker's output buffer.
+pub fn capture_head(len: usize, out: &mut [u8]) -> Result<usize, HttpError> {
+    http::render_head(Status::Ok, None, len, out)
+}
+
+/// The reply to `/learn` when no key was pressed in time.
+pub fn reply_no_capture(timeout_ms: u32, out: &mut [u8]) -> Served<'static> {
+    let error: Text<64> = text(format_args!("no key press within {timeout_ms} ms"));
+    reply(Status::Ok, &ErrorBody { ok: false, error: &error }, out)
 }
 
 /// Largest capture JSON: two frames of 512 durations of up to five digits, and the rest.
@@ -479,6 +511,35 @@ mod tests {
     }
 
     #[test]
+    fn learn_takes_a_timeout() {
+        let mut out = [0u8; 1024];
+        let learn = |ms| Served::Learn { timeout_ms: ms };
+        assert_eq!(served(b"POST /learn HTTP/1.1\r\n\r\n", &mut out), learn(LEARN_TIMEOUT_DEFAULT_MS));
+        assert_eq!(served(b"POST /learn? HTTP/1.1\r\n\r\n", &mut out), learn(LEARN_TIMEOUT_DEFAULT_MS));
+        assert_eq!(served(b"POST /learn?timeoutMs=500 HTTP/1.1\r\n\r\n", &mut out), learn(500));
+        for query in ["timeoutMs=0", "timeoutMs=60001", "timeoutMs=x", "timeout=5"] {
+            let request = format!("POST /learn?{query} HTTP/1.1\r\n\r\n");
+            let reply = reply_text(served(request.as_bytes(), &mut out), &out);
+            assert!(reply.starts_with("HTTP/1.1 400 "), "{query}: {reply}");
+        }
+        let reply = reply_text(served(b"GET /learn HTTP/1.1\r\n\r\n", &mut out), &out);
+        assert!(reply.starts_with("HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\n"), "{reply}");
+    }
+
+    #[test]
+    fn learn_replies() {
+        let mut out = [0u8; 1024];
+        let n = capture_head(1234, &mut out).unwrap();
+        let head = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(
+            head.starts_with("HTTP/1.1 200 OK\r\n")
+                && head.ends_with("Content-Length: 1234\r\nConnection: close\r\n\r\n")
+        );
+        let reply = reply_text(reply_no_capture(500, &mut out), &out);
+        assert!(reply.ends_with(r#"{"ok":false,"error":"no key press within 500 ms"}"#), "{reply}");
+    }
+
+    #[test]
     fn a_capture_replays_as_a_raw_key() {
         use crate::capture::{Burst, Grouper};
         use crate::key::{RAW_SLOTS, RawPool, Source};
@@ -494,7 +555,7 @@ mod tests {
             );
             at += u64::from(frame.length_us());
         }
-        let press = grouper.poll(u64::MAX).unwrap();
+        let press = grouper.poll(u64::MAX).cloned().unwrap();
         let mut buf = [0u8; CAPTURE_JSON_MAX];
         let n = capture_json(&Report::new(&press, false), &mut buf).unwrap();
         let json = core::str::from_utf8(&buf[..n]).unwrap();
@@ -524,7 +585,7 @@ mod tests {
         let mut grouper = Grouper::new();
         let _ = grouper.push(&Burst { start_us: 0, durations: &frame, carrier_pulses: 0 });
         let _ = grouper.push(&Burst { start_us: 20_000_000, durations: &frame, carrier_pulses: 0 });
-        let press = grouper.poll(u64::MAX).unwrap();
+        let press = grouper.poll(u64::MAX).cloned().unwrap();
         let mut buf = [0u8; CAPTURE_JSON_MAX];
         assert!(capture_json(&Report::new(&press, true), &mut buf).is_ok());
     }
