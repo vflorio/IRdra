@@ -138,10 +138,10 @@ Status: NEC works on a TV, short; held keys and the other protocol families wait
 - [x] Flag captures overlapping a transmission of the board (`duringTx`): the transmitter publishes the span of the last key it sent, from its first frame to its last mark, and the learner checks it with `Press::overlaps`.
 
 Exit check: a key pressed on a remote comes back with intro, repeats and a carrier within 2 % of the real one; replaying the capture as a raw key works on the device.
-Status: checked on the board, except the replay on a device:
+Status: done, checked on the board:
 - A TV remote's keys decode, NEC at about 37.7 kHz: most keys repeat with dittos (`nec1`), its volume keys repeat the whole frame (`nec2`), which the decoder tells apart.
 - Loopback: codes sent by the board come back decoded as sent, flagged `duringTx`, with the carrier above. A held key captured from the remote, replayed as a raw key, comes back with the same code and repeat count and every duration within 34 µs.
-- Still to do: replay a captured key on the TV itself (the only IR LED was aimed at the receivers for the loopback).
+- The same held key, replayed as a raw key from channel 0, changes the TV's volume as the remote does.
 
 Found on the way, both in the phase 1 network code, invisible until a reply grew past a few hundred bytes or a request lasted more than 10 s:
 - Frames of about 500 bytes and more never left the board. esp-hal asks the EMAC to insert the TCP and IP checksums (smoltcp computes none), and the EMAC skips the insertion when the frame does not fit in its TX FIFO, so the frame goes out with a wrong checksum and every retransmission is dropped too. `firmware/src/net.rs` wraps the driver so that smoltcp computes the outgoing checksums; the EMAC still verifies the incoming ones.
