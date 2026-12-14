@@ -1,1 +1,3 @@
-stack-size-threshold = 1024
+# The async tasks take about 1.3 KiB of stack each, well within what is left; 2 KiB still
+# catches a `Signal` (about 2.1 KiB) on a task stack, which must live in a static instead.
+stack-size-threshold = 2048

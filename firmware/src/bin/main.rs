@@ -115,6 +115,10 @@ fn boot(spawner: Spawner, p: Peripherals) -> Output<'static> {
     // SIG: held low until there is a transmitter, so no IR LED lights up.
     let sig = Output::new(p.GPIO4, Level::Low, OutputConfig::default());
 
+    // UART0 on the USB-serial bridge, same pins and 115200 baud the bootloader uses. Configured
+    // before anything is logged: reconfiguring it cuts off whatever is still in its FIFO.
+    let uart = Uart::new(p.UART0, uart::Config::default()).expect("UART0 config").with_rx(p.GPIO3).with_tx(p.GPIO1);
+
     let identity = &*IDENTITY.init(Identity::from_base_mac(base_mac()));
     info!("IRdra {VERSION}, {} ({})", identity.hostname, identity.mac);
 
@@ -125,8 +129,6 @@ fn boot(spawner: Spawner, p: Peripherals) -> Output<'static> {
         Output::new(p.GPIO16, Level::Low, out), // S2
         Output::new(p.GPIO13, Level::Low, out), // S3
     );
-    // UART0 on the USB-serial bridge, same pins and 115200 baud the bootloader uses.
-    let uart = Uart::new(p.UART0, uart::Config::default()).expect("UART0 config").with_rx(p.GPIO3).with_tx(p.GPIO1);
     spawner.spawn(console(uart.into_async(), mux).expect("console task"));
 
     let phy = BoardPhy::new(Output::new(p.GPIO12, Level::Low, out));

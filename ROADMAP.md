@@ -9,24 +9,25 @@ Legend: `[ ]` to do, `[~]` in progress, `[x]` done.
 
 The exit checks of the phases written without the board at hand, gathered so they can be run in one session.
 Run from `firmware/`; `<IP>` is the address in the `network up` line of the boot log.
+Phases 0 and 1 all passed on the board on 2026-12-14.
 
 Phase 0, the firmware still selects channels:
 
-- [ ] `./flash.sh -m` builds, flashes and opens the monitor; the log shows `IRdra 0.1.0, irdra-xxxxxx (aa:bb:…)` and `selected CH0`.
-- [ ] Typing `5` and Enter in the monitor logs `selected CH5 (S3..S0 = 0101)`; `16` and `abc` are refused with a message and change nothing.
-- [ ] `./console.sh -d 2 $(seq 0 15)` steps through all channels; S0–S3 on the multimeter match the binary value of each.
+- [x] `./flash.sh -m` builds, flashes and opens the monitor; the log shows `IRdra 0.1.0, irdra-xxxxxx (aa:bb:…)` and `selected CH0`.
+- [x] Typing `5` and Enter in the monitor logs `selected CH5 (S3..S0 = 0101)`; `16` and `abc` are refused with a message and change nothing.
+- [x] `./console.sh -d 2 $(seq 0 15)` steps through all channels; S0–S3 on the multimeter match the binary value of each.
 
 Phase 1, network:
 
-- [ ] Boot log, in order: `PHY ready at MDIO address 0`, `link up, 100 Mbit/s full duplex`, `network up: <IP>/<prefix> via <gateway>`.
-- [ ] The MAC printed at boot is the one on the sticker (or in `esptool read_mac`) plus 3 in its last byte, the hostname `irdra-xxxxxx` is its last three bytes, and both show up in the router's DHCP lease list.
-- [ ] `curl -i http://<IP>/status` gives `200` and the JSON of the README; a second call a few seconds later shows `uptimeMs` grown by as much.
-- [ ] `curl -i -X POST http://<IP>/status` gives `405` with `Allow: GET`; `curl -i http://<IP>/nope` gives `404`; both with a JSON `error`.
-- [ ] Unplug the cable: the log shows `link down` once (not repeated). Plug it back in: `link up, …` once, and `/status` answers again within a few seconds.
-- [ ] `seq 20 | xargs -P20 -I{} curl -s -o /dev/null -w '%{http_code}\n' http://<IP>/status | sort | uniq -c` prints `20 200`; repeat it a few times.
-- [ ] `nc <IP> 80` left idle is closed by the board after about 10 s; while it is open, `curl http://<IP>/status` still answers.
-- [ ] With the network up and under the 20-request load, the console still selects channels without delay.
-- [ ] Boot with the cable unplugged: the console works, and plugging the cable in later brings the network up.
+- [x] Boot log, in order: `PHY ready at MDIO address 0`, `link up, 100 Mbit/s full duplex`, `network up: <IP>/<prefix> via <gateway>`.
+- [x] The MAC printed at boot is the one on the sticker (or in `esptool read_mac`) plus 3 in its last byte, the hostname `irdra-xxxxxx` is its last three bytes, and both show up in the router's DHCP lease list.
+- [x] `curl -i http://<IP>/status` gives `200` and the JSON of the README; a second call a few seconds later shows `uptimeMs` grown by as much.
+- [x] `curl -i -X POST http://<IP>/status` gives `405` with `Allow: GET`; `curl -i http://<IP>/nope` gives `404`; both with a JSON `error`.
+- [x] Unplug the cable: the log shows `link down` once (not repeated). Plug it back in: `link up, …` once, and `/status` answers again within a few seconds.
+- [x] `seq 20 | xargs -P20 -I{} curl -s -o /dev/null -w '%{http_code}\n' http://<IP>/status | sort | uniq -c` prints `20 200`; repeat it a few times.
+- [x] `nc <IP> 80` left idle is closed by the board after about 10 s; while it is open, `curl http://<IP>/status` still answers.
+- [x] With the network up and under the 20-request load, the console still selects channels without delay.
+- [x] Boot with the cable unplugged: the console works, and plugging the cable in later brings the network up.
 
 When a check fails, copy the log from boot to the failure: the phase notes below say where each piece lives.
 
@@ -40,34 +41,36 @@ When a check fails, copy the log from boot to the failure: the phase notes below
 - [x] Add a `check.sh` at the root: `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` in `core/`, `cargo build --release` and clippy in `firmware/`.
 
 Exit check: `./check.sh` passes; the firmware still flashes and selects channels as today.
-Status: `./check.sh` passes; flashing and channel select on the board still to be checked (see [Board checks to run](#board-checks-to-run)).
+Status: done, checked on the board.
 
 ## Phase 1 — Ethernet and the async runtime
 
 The biggest risk: everything else depends on the network, and the esp-hal Ethernet driver is still behind the `unstable` feature.
 
-- [~] Move the firmware to the embassy executor through `esp-rtos`, with `embassy-time` at 1 MHz ticks.
-  - Done in code, not yet run on the board: esp-rtos 0.4 (the last release on esp-hal 1.2, whose EMAC driver the probe validated; esp-rtos 0.5 needs esp-hal 1.3), embassy-executor 0.10, embassy-net 0.9.
+- [x] Move the firmware to the embassy executor through `esp-rtos`, with `embassy-time` at 1 MHz ticks.
+  - esp-rtos 0.4 (the last release on esp-hal 1.2, whose EMAC driver the probe validated; esp-rtos 0.5 needs esp-hal 1.3), embassy-executor 0.10, embassy-net 0.9.
   - The console is now an async task: line editing and command parsing moved to `core::console`.
 - [x] PHY probe (`src/bin/phy_probe.rs`, `./flash.sh -b phy-probe -m`): the esp-hal 1.2 EMAC driver with `ApllClock` on GPIO17 finds the PHY at address 0, ID `0007:c0f1` (LAN8710A, revision 1), straps MODE 111 (all capable, auto-negotiation).
   - Found on the way: the PHY must be powered (GPIO12) only after the clock is running, because its nRST has no capacitor. The probe does it from its `Phy::init`, which runs inside `Ethernet::new` after the clock is configured; the real firmware does the same.
 - [x] Link up at 100 Mbit/s full duplex and frames received from the network, with the IR circuit wired as in the schematic.
-- [~] Bring up embassy-net on top of the async driver (`Ethernet::into_async`), reusing the probe's power-sequencing `Phy` wrapper around `GenericPhy`.
+- [x] Bring up embassy-net on top of the async driver (`Ethernet::into_async`), reusing the probe's power-sequencing `Phy` wrapper around `GenericPhy`.
   - `firmware/src/phy.rs`: `BoardPhy` powers the PHY from `init`, and reads the link at most every 250 ms: `GenericPhy::poll_link` wakes its caller at once, which would have kept the embassy-net runner reading MDIO in a busy loop. The runner is woken by an embassy timer for the next reading instead.
   - Fallback if the esp-hal driver misbehaves under load: the `esp-emac` or `ph-esp32-mac` crates, both bare metal with embassy-net support.
-- [~] DHCP, with the hostname `irdra-XXXXXX` from the last three bytes of the MAC; log the address on the console.
+- [x] DHCP, with the hostname `irdra-XXXXXX` from the last three bytes of the MAC; log the address on the console.
   - MAC and hostname are derived in `core::net::Identity`; the hostname is sent as DHCP option 12. mDNS (so that `irdra-XXXXXX.local` resolves) is still phase 7.
-- [~] Minimal HTTP server: a fixed pool of worker tasks, one TCP socket each, a hand-written HTTP/1.1 parser (request line, `Content-Length`, no chunked bodies), `GET /status` returning version, uptime and link state.
+- [x] Minimal HTTP server: a fixed pool of worker tasks, one TCP socket each, a hand-written HTTP/1.1 parser (request line, `Content-Length`, no chunked bodies), `GET /status` returning version, uptime and link state.
   - How: `picoserve` is the alternative if it fits the pool-of-sockets model and builds on Xtensa; decide after a short try, and prefer the hand-written parser if it adds more than it saves.
   - Decided: hand-written. `core::http` parses and renders, `core::api` routes and builds the JSON; `api::serve(bytes, snapshot) -> NeedMore | Reply | Abort` is the whole request handling as one pure function, tested on the host. The firmware's 20 workers only read, call it, write and close.
   - Requests that cannot fit (1 KiB, head and body) are refused with 431 or 413 as soon as that is known; chunked bodies get 501; idle connections are dropped after 10 s.
-- [~] Watch the link: log link down and up, keep the stack running across a cable unplug.
+  - Found on the board: with 20 clients reconnecting back to back (40 rounds of 20), about 1 connection in 1000 is refused with a RST. A worker listens again only after its previous client has closed, so a SYN can find every worker still hanging up. Harmless at the documented limit; see phase 7.
+- [x] Watch the link: log link down and up, keep the stack running across a cable unplug.
   - Each PHY reading goes through `core::net::link_change`, so every transition is logged once; `/status` reports the last reading.
+  - On the board, the network is back about 2 s after the link: embassy-net drops the address on link down and DHCP gets it again.
 
 Static RAM with 20 workers: about 119 KiB of the 192 KiB of DRAM (80 KiB of worker buffers, 18 KiB of Ethernet DMA), leaving about 73 KiB of stack.
 
 Exit check: `curl http://irdra-XXXXXX.local/status` (or by IP) answers; unplugging and replugging the cable, it answers again within a few seconds; 20 parallel `curl` requests are all served.
-Status: `./check.sh` passes; not yet run on the board (see [Board checks to run](#board-checks-to-run)).
+Status: done, checked on the board by IP (`.local` waits for mDNS in phase 7).
 
 ## Phase 2 — Codes and signals in `core/`
 
@@ -171,6 +174,7 @@ Exit check: the load check passes, and a single sequence sent alone is timed exa
 
 - [ ] Hardware watchdog (RWDT) fed by the arbiter loop; a panic or a stuck task reboots the board.
 - [ ] HTTP timeouts: a connection that sends nothing for 5 s is closed; a request body larger than the buffer gets `413`.
+- [ ] No refused connections when clients reconnect at once: keep a worker's next socket listening while it hangs up the previous one, or answer from a spare socket with `503`.
 - [ ] Counters in `/status`: frames sent per channel, captures, decode failures, refused requests, link drops, last reset reason.
 - [ ] Network configuration stored in flash (`esp-storage`): static address or DHCP, hostname; set from the console.
 - [ ] mDNS announcement of `irdra-XXXXXX.local` and an `_irdra._tcp` service, so hosts find boards without a DHCP reservation.
@@ -185,7 +189,6 @@ Exit check: the load check passes, and a single sequence sent alone is timed exa
 
 ## Open questions
 
-- Whether the esp-hal Ethernet driver works with the LAN8710A as it is (phase 1 answers it).
 - Whether the PCNT carrier estimate is accurate enough, or the second RMT channel on GPIO14 is needed (phase 4).
 - Whether the TSOP38238 reaches far enough on 56–58 kHz remotes; if not, the envelope can be rebuilt from the TSMP98000 carrier pulses instead (merge pulses closer than two carrier periods), at the cost of the second RMT channel above.
 - Whether 20 concurrent sockets fit in RAM next to the RMT and raw pools, or the limits in the README have to shrink.
