@@ -54,6 +54,7 @@ core/       irdra-core: no_std, no hardware, tested on the host with `cargo test
   decode      one decoder per protocol: captured frames → Code
   capture     frame splitting, repeat detection, carrier estimate
   sched       scheduling policy: lanes, arbitration, toggle state (pure, time passed in)
+  history     the last key presses as JSON, for the readers of /learn and /events
   key         queued keys, and the pool holding the frames of raw keys
   send        the send request, parsed straight into keys and pool frames
   api         routes, JSON request and response types (serde-json-core), `serve`: request bytes → reply
@@ -211,6 +212,19 @@ A capture, as returned by `/learn` and `/events`:
 `irregular` means a later frame differed from the first repeat, so the raw key is not a faithful copy of the press.
 `raw` is a raw key as `/send` takes it: a learned key replays verbatim. Its `minRepeats` is the number of repeats seen, so keys are best learned with a short press, and its `carrierHz` is 38 000 when the carrier was not measured (top-level `carrierHz` is then `null`).
 
+`GET /events` sends every key press from the moment of the request, as [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), until the client closes the connection:
+
+```
+event: capture
+id: 12
+data: {"code":"nec1:4.251:8","carrierHz":37950, …}
+
+```
+
+The `id` counts the key presses since boot, the same for every subscriber: a client that sees it skip has lost that many. There is no replay of past events, and the count restarts when the board does.
+After 15 s without a key press the stream carries a `: keep-alive` comment, so a client that hears nothing for longer knows the board is gone.
+One subscriber too many gets `503`.
+
 ### Limits
 
 Initial sizes, to be tuned once memory use is measured:
@@ -222,6 +236,7 @@ Initial sizes, to be tuned once memory use is measured:
 | durations per raw frame | 512 (the RMT memory of a channel) |
 | raw frames held at once, all lanes | 32 |
 | concurrent HTTP connections | 20 (16 waiting senders, plus status, learning and events) |
+| `/events` subscribers | 3 (each holds a connection while it stays) |
 | longest mark in a raw frame | 20 ms, to keep the LEDs out of continuous drive |
 
 ### Testing
@@ -232,7 +247,7 @@ Initial sizes, to be tuned once memory use is measured:
 ## Firmware
 
 Rust, bare metal on [esp-hal](https://github.com/esp-rs/esp-hal), in [firmware/](firmware/).
-For now it joins the network over DHCP, answers `GET /status`, transmits keys and captures them: `POST /channels/{n}/send` sends a request's keys on channel `n` and replies when they are out, and `POST /learn` replies with the next key press the receivers see.
+For now it joins the network over DHCP, answers `GET /status`, transmits keys and captures them: `POST /channels/{n}/send` sends a request's keys on channel `n` and replies when they are out, `POST /learn` replies with the next key press the receivers see, and `GET /events` streams all of them.
 There is no queue yet: a request that arrives while another one is transmitting gets `503`, and `/cancel` answers `501`.
 
 ```sh
@@ -243,6 +258,8 @@ curl http://<board address>/status
 
 curl -X POST http://<board address>/channels/0/send -d '{"id":"power","keys":[{"code":"nec1:4:8"}]}'
 # {"id":"power","ok":true,"waitMs":1,"durationMs":67}
+
+curl -N http://<board address>/events   # one event per key press, Ctrl+C to quit
 ```
 
 The address and hostname are logged on the console when DHCP completes.

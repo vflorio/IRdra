@@ -1,15 +1,13 @@
 //! The learner: groups the receiver's bursts into key presses, decodes each press, logs it, and
-//! publishes it as JSON for `POST /learn` and the console's `learn`.
-//!
-//! A press is rendered once, into [`LEARNED`]; readers copy it out in pieces and check its
-//! sequence number, so a reader never holds the buffer while it writes to a socket.
+//! publishes it as JSON, in [`LEARNED`], for `POST /learn`, `GET /events` and the console's `learn`.
 
 use embassy_futures::select::{Either, select};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
+use embassy_sync::semaphore::{GreedySemaphore, Semaphore, SemaphoreReleaser};
 use embassy_time::{Duration, Instant, Timer};
-use irdra_core::api::{CAPTURE_JSON_MAX, capture_json};
 use irdra_core::capture::{Burst, Grouper, Press, RepeatKind, Report};
+use irdra_core::history::History;
 use log::{info, warn};
 
 use crate::rx::{BURSTS, FILLED, FREE, Filled};
@@ -18,26 +16,21 @@ use crate::tx;
 /// How often a reader waiting for a press looks for a new one.
 const WAIT_STEP: Duration = Duration::from_millis(20);
 
-/// The last press, rendered.
-pub struct Learned {
-    /// Incremented for every press rendered; 0 before the first.
-    seq: u32,
-    len: usize,
-    json: [u8; CAPTURE_JSON_MAX],
+/// Clients subscribed to `/events` at once: each holds an HTTP worker for as long as it stays.
+const SUBSCRIBERS_MAX: usize = 3;
+
+/// The last presses, rendered.
+pub static LEARNED: Mutex<CriticalSectionRawMutex, History> = Mutex::new(History::new());
+
+static SUBSCRIBERS: GreedySemaphore<CriticalSectionRawMutex> = GreedySemaphore::new(SUBSCRIBERS_MAX);
+
+/// A place among the `/events` subscribers, given back when dropped.
+pub type Subscription = SemaphoreReleaser<'static, GreedySemaphore<CriticalSectionRawMutex>>;
+
+/// Takes a place among the `/events` subscribers, if one is free.
+pub fn subscribe() -> Option<Subscription> {
+    SUBSCRIBERS.try_acquire(1)
 }
-
-impl Learned {
-    const fn new() -> Self {
-        Self { seq: 0, len: 0, json: [0; CAPTURE_JSON_MAX] }
-    }
-
-    /// The press's JSON, if it is still the press `seq`.
-    pub fn json(&self, seq: u32) -> Option<&[u8]> {
-        (self.seq == seq).then_some(&self.json[..self.len])
-    }
-}
-
-pub static LEARNED: Mutex<CriticalSectionRawMutex, Learned> = Mutex::new(Learned::new());
 
 /// Takes the receiver's bursts and publishes every press, forever.
 pub async fn run(grouper: &'static mut Grouper) -> ! {
@@ -74,18 +67,8 @@ async fn publish(press: &Press) {
     let (from, until) = tx::last_transmission();
     let report = Report::new(press, press.overlaps(from, until));
     log_report(&report);
-    LEARNED.lock().await.render(&report);
-}
-
-impl Learned {
-    fn render(&mut self, report: &Report<'_>) {
-        match capture_json(report, &mut self.json) {
-            Ok(len) => {
-                self.len = len;
-                self.seq = self.seq.wrapping_add(1).max(1);
-            }
-            Err(e) => warn!("capture not published: {e:?}"),
-        }
+    if let Err(e) = LEARNED.lock().await.record(&report) {
+        warn!("capture not published: {e:?}");
     }
 }
 
@@ -111,20 +94,17 @@ fn log_report(report: &Report<'_>) {
     }
 }
 
-/// The sequence number of the last press; a reader waits for the next one with [`wait_after`].
+/// The number of the last press; a reader waits for the next one with [`wait_after`].
 pub async fn latest() -> u32 {
-    LEARNED.lock().await.seq
+    LEARNED.lock().await.last()
 }
 
-/// Waits for a press after `seq` until `deadline`; returns the new press's sequence number.
+/// Waits for a press after `seq` until `deadline`; returns its number.
 pub async fn wait_after(seq: u32, deadline: Instant) -> Option<u32> {
     loop {
-        let latest = latest().await;
-        if latest != seq {
-            return Some(latest);
-        }
-        if Instant::now() >= deadline {
-            return None;
+        let next = LEARNED.lock().await.next_after(seq);
+        if next.is_some() || Instant::now() >= deadline {
+            return next;
         }
         Timer::after(WAIT_STEP).await;
     }

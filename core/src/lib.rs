@@ -14,6 +14,7 @@ pub mod code;
 pub mod console;
 pub mod decode;
 pub mod encode;
+pub mod history;
 pub mod http;
 pub mod key;
 pub mod net;

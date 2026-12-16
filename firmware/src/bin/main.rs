@@ -5,7 +5,8 @@
 //!
 //! - `console`: UART bytes into the line editor, commands onto the transmitter and the learner;
 //! - `receiver`: the RMT's bursts from the TSOP and the PCNT's carrier pulses, to the learner;
-//! - `learner`: bursts into key presses, each decoded, logged and kept for `/learn`;
+//! - `learner`: bursts into key presses, each decoded, logged and kept for `/learn` and
+//!   `/events`;
 //! - `net_runner`: the embassy-net stack over the EMAC;
 //! - `net_watch`: logs the DHCP address as it comes and goes;
 //! - `http_worker`, [`HTTP_WORKERS`] of them: one TCP socket each, request bytes into
@@ -25,6 +26,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_executor::Spawner;
+use embassy_futures::select::{Either, select};
 use embassy_net::tcp::{self, TcpSocket};
 use embassy_net::{DhcpConfig, Runner, StackResources, StaticConfigV4};
 use embassy_time::{Duration, Instant, with_timeout};
@@ -44,7 +46,7 @@ use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{self, Uart};
 use esp_println::{print, println};
 use irdra::Mux;
-use irdra::learn::{self, LEARNED, Learned};
+use irdra::learn::{self, LEARNED};
 use irdra::net::SoftTxChecksums;
 use irdra::phy::{self, BoardPhy};
 use irdra::rx::{self, Receiver};
@@ -52,6 +54,7 @@ use irdra::tx::{RawPoolLock, Transmitter, TxError, TxLock, TxMemory};
 use irdra_core::api::{self, Served};
 use irdra_core::capture::Grouper;
 use irdra_core::console::{Command, CommandError, Edit, Line, LineEditor, SEND_USAGE, parse_command};
+use irdra_core::history::History;
 use irdra_core::http::HttpError;
 use irdra_core::key::RawPool;
 use irdra_core::net::{Identity, Ipv4Config};
@@ -76,6 +79,9 @@ const HTTP_WORKERS: usize = 20;
 /// So the timeout is off while the board works on a request (a long job, a learn waiting for a
 /// key), and back on as the reply starts: writing to an empty buffer restarts its clock.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// A comment goes out on an event stream silent for this long. A client that does not acknowledge
+/// it within `HTTP_TIMEOUT` is dropped.
+const EVENTS_KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(15);
 /// TCP receive and transmit buffers of each worker's socket.
 const SOCKET_BUFFER: usize = 1024;
 /// Largest request, head and body.
@@ -335,6 +341,10 @@ async fn exchange<'a>(
 }
 
 /// Does what `serve` decided and writes the reply.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "as for `connection`: the future of `exchange`, which holds this one, is 480 bytes"
+)]
 async fn respond(
     socket: &mut TcpSocket<'_>,
     served: Served<'_>,
@@ -349,6 +359,7 @@ async fn respond(
             api::reply_error(HttpError::NotImplemented("cancel comes with the queue of phase 6"), response)
         }
         Served::Learn { timeout_ms } => return learn_reply(socket, timeout_ms, response).await,
+        Served::Events => return events(socket, response).await,
         served => served,
     };
     match served {
@@ -357,8 +368,7 @@ async fn respond(
     }
 }
 
-/// Serves `POST /learn`: waits for the next key press, then sends its capture from the learner's
-/// buffer, a piece at a time, since it can be larger than `response`.
+/// Serves `POST /learn`: waits for the next key press, then sends its capture.
 async fn learn_reply(socket: &mut TcpSocket<'_>, timeout_ms: u32, response: &mut [u8]) -> Result<(), ConnError> {
     let after = learn::latest().await;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
@@ -368,15 +378,65 @@ async fn learn_reply(socket: &mut TcpSocket<'_>, timeout_ms: u32, response: &mut
     };
     let Some(len) = LEARNED.lock().await.json(seq).map(<[u8]>::len) else { return Err(ConnError::Superseded) };
     let Ok(head) = api::capture_head(len, response) else { return Ok(()) };
+    write(socket, &response[..head]).await.map_err(ConnError::Tcp)?;
+    write_capture(socket, seq, response).await?;
+    socket.flush().await.map_err(ConnError::Tcp)
+}
+
+/// Serves `GET /events`: sends every key press from now on, until the client leaves.
+async fn events(socket: &mut TcpSocket<'_>, response: &mut [u8]) -> Result<(), ConnError> {
+    let Some(_subscription) = learn::subscribe() else {
+        let Served::Reply(n) = api::reply_events_full(response) else { return Ok(()) };
+        return write_all(socket, &response[..n]).await.map_err(ConnError::Tcp);
+    };
+    let mut seen = learn::latest().await;
+    let Ok(head) = api::events_head(response) else { return Ok(()) };
     write_all(socket, &response[..head]).await.map_err(ConnError::Tcp)?;
-    let mut sent = 0;
-    while sent < len {
-        let n = LEARNED.lock().await.json(seq).map(|json| copy_piece(&json[sent..], response));
-        let n = n.ok_or(ConnError::Superseded)?;
-        write_all(socket, &response[..n]).await.map_err(ConnError::Tcp)?;
-        sent += n;
+    loop {
+        // Nothing is expected from the client until the next write: see HTTP_TIMEOUT.
+        socket.set_timeout(None);
+        let next = learn::wait_after(seen, Instant::now() + EVENTS_KEEP_ALIVE_PERIOD);
+        match select(next, client_left(socket)).await {
+            Either::First(Some(seq)) => {
+                write_event(socket, seq, response).await?;
+                seen = seq;
+            }
+            Either::First(None) => write_all(socket, api::EVENTS_KEEP_ALIVE).await.map_err(ConnError::Tcp)?,
+            Either::Second(()) => return Ok(()),
+        }
     }
-    Ok(())
+}
+
+/// Sends press `seq` as an event. If the press is overwritten meanwhile, the error closes the
+/// connection, and the client discards the incomplete event.
+async fn write_event(socket: &mut TcpSocket<'_>, seq: u32, response: &mut [u8]) -> Result<(), ConnError> {
+    let Ok(head) = api::event_head(seq, response) else { return Ok(()) };
+    write(socket, &response[..head]).await.map_err(ConnError::Tcp)?;
+    write_capture(socket, seq, response).await?;
+    write_all(socket, api::EVENT_END).await.map_err(ConnError::Tcp)
+}
+
+/// Sends the JSON of press `seq` from the learner's history, a piece at a time through
+/// `response`, since it can be larger. The caller flushes.
+async fn write_capture(socket: &mut TcpSocket<'_>, seq: u32, response: &mut [u8]) -> Result<(), ConnError> {
+    let mut sent = 0;
+    loop {
+        let n = LEARNED.lock().await.json(seq).map(|json| copy_piece(&json[sent..], response));
+        match n.ok_or(ConnError::Superseded)? {
+            0 => return Ok(()),
+            n => {
+                write(socket, &response[..n]).await.map_err(ConnError::Tcp)?;
+                sent += n;
+            }
+        }
+    }
+}
+
+/// Waits for the client to close its side, or for the connection to break. Anything it sends
+/// after its request is ignored.
+async fn client_left(socket: &mut TcpSocket<'_>) {
+    let mut sink = [0u8; 16];
+    while let Ok(1..) = socket.read(&mut sink).await {}
 }
 
 /// Copies as much of `from` as fits into `to`; returns how much.
@@ -414,14 +474,20 @@ fn reply_sent(lane: Channel, id: Option<&str>, sent: Result<Outcome, TxError>, r
     }
 }
 
-/// Writes a reply, or part of one, with the socket's timeout on.
-async fn write_all(socket: &mut TcpSocket<'_>, mut bytes: &[u8]) -> Result<(), tcp::Error> {
+/// Writes a reply, or the last part of one, and waits until the client has it all.
+async fn write_all(socket: &mut TcpSocket<'_>, bytes: &[u8]) -> Result<(), tcp::Error> {
+    write(socket, bytes).await?;
+    socket.flush().await
+}
+
+/// Writes part of a reply into the socket's buffer, with the socket's timeout on.
+async fn write(socket: &mut TcpSocket<'_>, mut bytes: &[u8]) -> Result<(), tcp::Error> {
     socket.set_timeout(Some(HTTP_TIMEOUT));
     while !bytes.is_empty() {
         let n = socket.write(bytes).await?;
         bytes = &bytes[n..];
     }
-    socket.flush().await
+    Ok(())
 }
 
 /// Why a connection ended without a reply.
@@ -525,7 +591,7 @@ fn log_no_capture() {
     warn!("no key press within {} s", CONSOLE_LEARN_TIMEOUT.as_secs());
 }
 
-fn print_capture(learned: &Learned, seq: u32) {
+fn print_capture(learned: &History, seq: u32) {
     match learned.json(seq).map(core::str::from_utf8) {
         Some(Ok(json)) => println!("{json}"),
         _ => warn!("the capture was replaced by a newer one"),

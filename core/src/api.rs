@@ -14,6 +14,7 @@ use crate::net::{Duplex, Ipv4Config, LinkStatus};
 use crate::sched::Outcome;
 use crate::send::SendError;
 use crate::status::BoardStatus;
+use crate::text::SliceWriter;
 
 /// Largest JSON body the board produces.
 pub const BODY_MAX: usize = 512;
@@ -29,6 +30,7 @@ pub enum Route {
     Send(Channel),
     Cancel(Channel),
     Learn { timeout_ms: u32 },
+    Events,
 }
 
 /// Maps a request to the route that serves it.
@@ -37,11 +39,15 @@ pub fn route(request: &Request<'_>) -> Result<Route, HttpError> {
         Method::Post => Ok(route),
         Method::Get => Err(HttpError::MethodNotAllowed { allow: "POST" }),
     };
-    match (request.path, request.method) {
-        ("/status", Method::Get) => Ok(Route::Status),
-        ("/status", _) => Err(HttpError::MethodNotAllowed { allow: "GET" }),
-        ("/learn", _) => post(Route::Learn { timeout_ms: learn_timeout(request.query)? }),
-        (path, _) => match channel_action(path).ok_or(HttpError::NotFound)? {
+    let get = |route| match request.method {
+        Method::Get => Ok(route),
+        Method::Post => Err(HttpError::MethodNotAllowed { allow: "GET" }),
+    };
+    match request.path {
+        "/status" => get(Route::Status),
+        "/events" => get(Route::Events),
+        "/learn" => post(Route::Learn { timeout_ms: learn_timeout(request.query)? }),
+        path => match channel_action(path).ok_or(HttpError::NotFound)? {
             (lane, "send") => post(Route::Send(lane)),
             (lane, "cancel") => post(Route::Cancel(lane)),
             _ => Err(HttpError::NotFound),
@@ -83,6 +89,10 @@ pub enum Served<'a> {
     /// Wait up to `timeout_ms` for the next key press; send it with [`capture_head`] and its
     /// [`capture_json`], or reply with [`reply_no_capture`].
     Learn { timeout_ms: u32 },
+    /// Send [`events_head`], then every key press as an event ([`event_head`], its
+    /// [`capture_json`], [`EVENT_END`]) and [`EVENTS_KEEP_ALIVE`] when there are none, until the
+    /// client leaves; or reply with [`reply_events_full`].
+    Events,
 }
 
 /// Serves the bytes `received` so far on a connection, out of a receive buffer of `capacity`
@@ -98,6 +108,7 @@ pub fn serve<'a>(received: &'a [u8], capacity: usize, board: &BoardStatus<'_>, o
         Ok(Route::Send(lane)) => Served::Send { lane, body: request.body },
         Ok(Route::Cancel(lane)) => Served::Cancel { lane },
         Ok(Route::Learn { timeout_ms }) => Served::Learn { timeout_ms },
+        Ok(Route::Events) => Served::Events,
         Err(error) => reply_error(error, out),
     }
 }
@@ -173,6 +184,32 @@ pub fn capture_head(len: usize, out: &mut [u8]) -> Result<usize, HttpError> {
 pub fn reply_no_capture(timeout_ms: u32, out: &mut [u8]) -> Served<'static> {
     let error: Text<64> = text(format_args!("no key press within {timeout_ms} ms"));
     reply(Status::Ok, &ErrorBody { ok: false, error: &error }, out)
+}
+
+/// The head of the reply to `/events`; the events follow.
+pub fn events_head(out: &mut [u8]) -> Result<usize, HttpError> {
+    http::render_event_stream_head(out)
+}
+
+/// What comes before the JSON of capture number `seq` in the event stream. The number is the
+/// event's `id`, so a client that sees it skip knows how many captures it lost.
+pub fn event_head(seq: u32, out: &mut [u8]) -> Result<usize, HttpError> {
+    let mut w = SliceWriter::new(out);
+    write!(w, "event: capture\nid: {seq}\ndata: ").map_err(|_| HttpError::ResponseTooLarge)?;
+    Ok(w.len())
+}
+
+/// What comes after the JSON of a capture in the event stream. The JSON is a single line.
+pub const EVENT_END: &[u8] = b"\n\n";
+
+/// A comment, which clients ignore: sent on a silent event stream, so that a client that is gone
+/// without closing the connection is found out.
+pub const EVENTS_KEEP_ALIVE: &[u8] = b": keep-alive\n\n";
+
+/// The reply to `/events` when as many clients as the board allows are already subscribed.
+pub fn reply_events_full(out: &mut [u8]) -> Served<'static> {
+    let error = "too many /events subscribers, retry later";
+    reply(Status::ServiceUnavailable, &ErrorBody { ok: false, error }, out)
 }
 
 /// Largest capture JSON: two frames of 512 durations of up to five digits, and the rest.
@@ -540,6 +577,24 @@ mod tests {
     }
 
     #[test]
+    fn events_stream() {
+        let mut out = [0u8; 1024];
+        assert_eq!(served(b"GET /events HTTP/1.1\r\nAccept: text/event-stream\r\n\r\n", &mut out), Served::Events);
+        let reply = reply_text(served(b"POST /events HTTP/1.1\r\n\r\n", &mut out), &out);
+        assert!(reply.starts_with("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\n"), "{reply}");
+        let reply = reply_text(reply_events_full(&mut out), &out);
+        assert!(reply.starts_with("HTTP/1.1 503 "), "{reply}");
+
+        let n = events_head(&mut out).unwrap();
+        let head = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"), "{head}");
+        assert!(head.ends_with("\r\n\r\n") && !head.contains("Content-Length"), "{head}");
+        let n = event_head(7, &mut out).unwrap();
+        assert_eq!(&out[..n], b"event: capture\nid: 7\ndata: ");
+        assert_eq!(event_head(7, &mut [0; 8]), Err(HttpError::ResponseTooLarge));
+    }
+
+    #[test]
     fn a_capture_replays_as_a_raw_key() {
         use crate::capture::{Burst, Grouper};
         use crate::key::{RAW_SLOTS, RawPool, Source};
@@ -565,6 +620,8 @@ mod tests {
         assert!(json.contains(fields), "{json}");
         assert!(json.contains(r#""intro":[9024,4512,564,564,"#), "{json}");
         assert!(json.ends_with(r#""repeat":[9024,2256,564,96156],"minRepeats":1}}"#), "{json}");
+
+        assert!(!json.contains(['\r', '\n']), "an event's data is one line");
 
         // The raw member, sent back as a key, gives the frames that were captured.
         let raw = &json[json.find(r#""raw":"#).unwrap() + 6..json.len() - 1];

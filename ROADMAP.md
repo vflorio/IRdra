@@ -161,7 +161,11 @@ This is what makes the board useful for completing key maps, so it comes before 
   - A short press gives no repeat frame: it decodes as `nec1` or `necx2`, the common variants; `nec2` and `necx1` need the key held. Without a carrier measurement, RCA decodes as `rca`.
 - [x] Property tests: for every protocol and a spread of field values, `decode(encode(code))` gives `code` back, also with each duration randomly stretched or shortened by up to 20 %.
   - The 20 % (of the unit) jitter is tested with up to ±5 % of clock error, ±10 % with 10 % jitter, and 80–120 µs of mark excess. Measured on 20 000 frames per case: no failure except RC5 with alternating bits at 20 % jitter, 7 in 20 000, where the noise makes the frame genuinely ambiguous.
-- [ ] `GET /events` (server-sent events), one `capture` event per key press, several subscribers at once.
+- [x] `GET /events` (server-sent events), one `capture` event per key press, several subscribers at once.
+  - Done. `core::history` keeps the last two presses rendered and numbered, so a reader still sending one press does not lose it when the next arrives; `/learn` and `/events` read the same buffers. The number is the event's `id`. The second buffer costs 6.5 KiB of RAM, leaving about 87 kB of stack.
+  - At most 3 subscribers, since each holds an HTTP worker; one more gets `503`. A client that closes gives its place back at once; one that vanishes is found by the keep-alive comment, sent every 15 s of silence, within 25 s.
+  - Checked on the board with the channel 0 LED at the receivers: 3 subscribers get the same events in the same order, 20 keys in 6 s all arrive, captures over 1 KiB arrive whole, 60 clients that come and go leave every place free, and a client cut off the network without closing is dropped after 23 s.
+  - Found on the way: `sony20` and `rca38` keys held for 600 ms do not decode, while at 300 ms they do. Their gaps between frames are shorter than the 15 ms idle threshold, so the whole press is one burst; it overflows the 256 RMT entries, is dropped, and only its tail is seen. See the open questions.
 - [ ] Bench loopback check: a console command and a host script that send each protocol on one channel, with its LED pointed at the receivers, and compare the decoded capture with what was sent.
 - [ ] Host tool `tools/learn.py` (Python, standard library only):
   - takes a list of key names, asks to press each in turn, listens on `/events`;
@@ -210,4 +214,5 @@ Exit check: the load check passes, and a single sequence sent alone is timed exa
 ## Open questions
 
 - 56–58 kHz remotes: the TSOP38238 does not follow them even at 15 cm (phase 4), so their envelope has to be rebuilt from the TSMP98000 carrier pulses (merge pulses closer than two carrier periods), with a second RMT channel on GPIO14.
+- Long presses of `sony20`, `rca` and `rca38` overflow the RMT receiver (found in phase 5). Lowering the idle threshold is not enough for RCA: it must stay above the 9 ms NEC lead-in mark, while RCA's gap is 7.4 ms. Options: keep the entries recorded before the overflow instead of dropping them, or have the host ask for short presses.
 - Whether 20 concurrent sockets fit in RAM next to the RMT and raw pools, or the limits in the README have to shrink.

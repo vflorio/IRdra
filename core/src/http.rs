@@ -272,6 +272,20 @@ pub fn render_head(
     Ok(w.len())
 }
 
+/// Writes the head of a stream of server-sent events, which has no length: it lasts until either
+/// side closes the connection. Returns the number of bytes written.
+pub fn render_event_stream_head(out: &mut [u8]) -> Result<usize, HttpError> {
+    let mut w = SliceWriter::new(out);
+    write!(
+        w,
+        "HTTP/1.1 {} {}\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        Status::Ok.code(),
+        Status::Ok.reason()
+    )
+    .map_err(|_| HttpError::ResponseTooLarge)?;
+    Ok(w.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
