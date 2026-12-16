@@ -67,6 +67,8 @@ pub enum HttpError {
     PayloadTooLarge,
     HeadersTooLarge,
     NotImplemented(&'static str),
+    /// Nothing is wrong with the request, but the board has no room for it now.
+    Unavailable(&'static str),
     VersionNotSupported,
     /// The response did not fit in the output buffer.
     ResponseTooLarge,
@@ -83,6 +85,7 @@ impl HttpError {
             Self::PayloadTooLarge => Status::PayloadTooLarge,
             Self::HeadersTooLarge => Status::HeadersTooLarge,
             Self::NotImplemented(_) => Status::NotImplemented,
+            Self::Unavailable(_) => Status::ServiceUnavailable,
             Self::VersionNotSupported => Status::VersionNotSupported,
             Self::ResponseTooLarge | Self::Internal(_) => Status::InternalError,
         }
@@ -91,7 +94,7 @@ impl HttpError {
     /// The message put in the error body.
     pub fn message(self) -> &'static str {
         match self {
-            Self::BadRequest(why) | Self::NotImplemented(why) | Self::Internal(why) => why,
+            Self::BadRequest(why) | Self::NotImplemented(why) | Self::Unavailable(why) | Self::Internal(why) => why,
             Self::NotFound => "no such resource",
             Self::MethodNotAllowed { .. } => "method not allowed on this resource",
             Self::PayloadTooLarge => "request body too large",
@@ -125,23 +128,40 @@ pub struct Request<'a> {
     pub body: &'a [u8],
 }
 
+/// The largest request the board takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Bytes by which the head must be over.
+    pub head: usize,
+    /// Head and body.
+    pub total: usize,
+}
+
 /// The result of parsing what has been received so far.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Parsed<'a> {
-    /// Valid so far; read more bytes and parse again.
-    Incomplete,
+    /// Valid so far; read more bytes and parse again. The request takes `size` bytes in all, or at
+    /// least that many while its head is not over.
+    Incomplete {
+        size: usize,
+    },
     Complete(Request<'a>),
 }
 
 const HEAD_END: &[u8] = b"\r\n\r\n";
 
-/// Parses the bytes received so far, `received`, out of a buffer of `capacity` bytes.
+/// Parses the bytes received so far.
 ///
-/// Requests that can never fit in `capacity` are refused as soon as that is known, so the caller
-/// never has to read into a full buffer.
-pub fn parse_request(received: &[u8], capacity: usize) -> Result<Parsed<'_>, HttpError> {
+/// Requests over the `limits` are refused as soon as that is known, so a buffer of `limits.head`
+/// bytes always has room for the rest of a head, and the size of the request is known before its
+/// body needs a larger one.
+pub fn parse_request(received: &[u8], limits: Limits) -> Result<Parsed<'_>, HttpError> {
     let Some(head_len) = find(received, HEAD_END).map(|at| at + HEAD_END.len()) else {
-        return if received.len() >= capacity { Err(HttpError::HeadersTooLarge) } else { Ok(Parsed::Incomplete) };
+        return if received.len() >= limits.head {
+            Err(HttpError::HeadersTooLarge)
+        } else {
+            Ok(Parsed::Incomplete { size: received.len() + 1 })
+        };
     };
     let head = core::str::from_utf8(&received[..head_len - HEAD_END.len()])
         .map_err(|_| HttpError::BadRequest("request head is not UTF-8"))?;
@@ -149,11 +169,11 @@ pub fn parse_request(received: &[u8], capacity: usize) -> Result<Parsed<'_>, Htt
     let (method, path, query) = parse_request_line(lines.next().unwrap_or_default())?;
     let body_len = lines.try_fold(None, |len, line| parse_header(line).and_then(|h| body_length(len, h)))?;
     let total =
-        head_len.checked_add(body_len.unwrap_or(0)).filter(|&t| t <= capacity).ok_or(HttpError::PayloadTooLarge)?;
+        head_len.checked_add(body_len.unwrap_or(0)).filter(|&t| t <= limits.total).ok_or(HttpError::PayloadTooLarge)?;
     Ok(match received.get(head_len..total) {
         Some(body) if received.len() == total => Parsed::Complete(Request { method, path, query, body }),
         Some(_) => return Err(HttpError::BadRequest("data after the request body")),
-        None => Parsed::Incomplete,
+        None => Parsed::Incomplete { size: total },
     })
 }
 
@@ -290,10 +310,10 @@ pub fn render_event_stream_head(out: &mut [u8]) -> Result<usize, HttpError> {
 mod tests {
     use super::*;
 
-    const CAP: usize = 256;
+    const LIMITS: Limits = Limits { head: 256, total: 512 };
 
     fn parse(bytes: &[u8]) -> Result<Parsed<'_>, HttpError> {
-        parse_request(bytes, CAP)
+        parse_request(bytes, LIMITS)
     }
 
     fn complete(bytes: &[u8]) -> Request<'_> {
@@ -325,14 +345,16 @@ mod tests {
     fn incomplete_until_head_and_body_arrive() {
         let full = b"POST /x HTTP/1.1\r\nContent-Length: 4\r\n\r\nabcd";
         for cut in 0..full.len() {
-            assert_eq!(parse(&full[..cut]), Ok(Parsed::Incomplete), "cut at {cut}");
+            // The size is known once the head is over.
+            let size = if cut < full.len() - 4 { cut + 1 } else { full.len() };
+            assert_eq!(parse(&full[..cut]), Ok(Parsed::Incomplete { size }), "cut at {cut}");
         }
         assert!(matches!(parse(full), Ok(Parsed::Complete(_))));
     }
 
     #[test]
     fn head_filling_the_buffer_is_too_large() {
-        let head = [b'a'; CAP];
+        let head = [b'a'; LIMITS.head];
         assert_eq!(parse(&head), Err(HttpError::HeadersTooLarge));
     }
 
@@ -343,6 +365,14 @@ mod tests {
             parse(b"POST /x HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n"),
             Err(HttpError::BadRequest("invalid Content-Length"))
         );
+    }
+
+    #[test]
+    fn a_body_may_outgrow_the_buffer_of_the_head() {
+        let head = b"POST /x HTTP/1.1\r\nContent-Length: 400\r\n\r\n";
+        assert_eq!(parse(head), Ok(Parsed::Incomplete { size: head.len() + 400 }));
+        let request = [&head[..], &[b'z'; 400]].concat();
+        assert_eq!(complete(&request).body.len(), 400);
     }
 
     #[test]

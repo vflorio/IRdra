@@ -192,15 +192,26 @@ Status: done. A remote was learned with `tools/learn.py` and its map replayed on
   - Keys move out of the scheduler when sent, and come back in `Finished.unsent` or `Refused.keys` when cancelled or refused, so raw pool slots can always be released.
   - A job reports `Sent { wait_us, duration_us }` (the `waitMs` and `durationMs` of the reply) or `Cancelled`. Size: 16 × 4 jobs × 32 keys, about 32 KiB with 16-byte keys. It goes in a static.
 - [x] Policy tests: earliest due key first, ties round-robin; a key holds the transmitter for all its frames; the trailing gap and `keyDelayMs` are given to other lanes; no lane starves when every other lane keeps sending; cancel never cuts a key.
+  - After a cancel, the next job of the lane waits for the last key's gap, not for the key delay of the job cancelled.
   - Also: a lone job is timed exactly (key, gap and delay back to back); toggles flip per key and per lane, and carry over to the lane's next job; a cancel between two keys ends the job at once.
-- [x] Raw pool: 32 frame slots shared by all lanes, allocated when a request is accepted and freed when its key has been sent; a request that does not fit gets `503` before anything is queued.
+- [x] Raw pool: 32 frame slots shared by all lanes, allocated when a request is accepted and freed when its key is about to be sent; a request that does not fit gets `503` before anything is queued.
   - Done (`core/src/key.rs`, `core/src/send.rs`). The parser validates each raw duration as it reads it, straight into a pool slot, so a 512-duration frame is never held on the stack. It records every slot it takes and gives them all back if the request is refused at any point.
-  - Slots are not `Clone` and are released by value (`Key::release`, `SendJob::release`), so a slot cannot be released twice. The pool is about 33 KiB and goes in a static, behind the same lock as the scheduler.
-  - Not yet decided: the request buffer. Today it is 1 KiB per worker, enough for about 30 code keys but for no raw frame longer than about 150 durations. Raw keys need a larger buffer, perhaps one shared buffer for large requests; to settle with the memory measurements of phase 7.
-- [ ] Firmware: the arbiter task, the job completion signal back to the HTTP workers, `POST /channels/{n}/cancel`, per-lane queue depth in `/status`.
+  - Slots are not `Clone` and are released by value (`Key::release`), so a slot cannot be released twice. The pool is about 33 KiB and goes in a static, behind the same lock as the scheduler.
+  - Request buffer: 1 KiB per worker, plus one of 8 KiB shared by all, for the raw keys that need it (the largest, as captured, is 6.6 KiB). A request moves to it once its head gives its size, and holds it only until its body is parsed, 10 s at most; another one waits up to 5 s, then gets `503`.
+- [x] Firmware: the arbiter task, the job completion signal back to the HTTP workers, `POST /channels/{n}/cancel`, per-lane queue depth in `/status`.
+  - Done (`firmware/src/arbiter.rs` over `core/src/queue.rs`, which puts the scheduler and the pool behind one lock). Each HTTP worker and the console is a `Client`, with one job at a time and a signal for its end; the ticket of a job is its client's number.
+  - The arbiter runs on an interrupt executor. On the executor of the other tasks, requests with raw keys arriving during a held key delayed a repeat by up to 5.9 ms; from the interrupt, by 0.26 ms at most.
+  - The receiver's task runs there too, and its idle threshold goes from 15.0 to 15.1 ms. A phase 4 bug found here: Sony codes whose gap is 15.0 ms (`sony20` with six bits set) lost two presses in three, the next frame starting while the RMT was being re-armed. `tools/loopback.py` now always sends codes with the gaps nearest to the threshold.
+  - `duringTx` looks at the last 16 keys sent, not only at the last: under load, other channels send between the end of a press and its report.
+  - A client that goes away does not cancel its job: the worker finds out when it replies.
+  - RAM: 61 KiB for the queue and the pool, 88 of the 96 KiB of `dram2` for HTTP; 60 KiB are left for the stack.
+  - Checked on the board: a full lane and a full pool (`503`), cancel with a key in flight, between keys and during the last key, raw keys of two 512-duration frames, 8 of them at once, a client that stops halfway through a large request.
 - [ ] Load check on the bench: 16 concurrent sequences of 10 keys, each on its own channel, all complete; every frame on the scope is intact; per-key timing within each lane matches its `keyDelayMs` or more.
+  - `tools/load.py` passes: 160 keys in 27 s, no sequence shorter than alone, and the frames of channel 0, seen by the receivers, all intact, also with `keyDelayMs` of 1 s.
+  - Left: the frames of the other 15 channels, which need an LED moved to the receivers (`tools/load.py -c`) or a logic analyser.
 
 Exit check: the load check passes, and a single sequence sent alone is timed exactly as in phase 3.
+Status: built. Alone, one NEC key takes 67 ms, 2 s of hold 1956 ms, and three keys are `keyDelayMs` apart within 1 ms; the load check passes on channel 0, the other channels are still to be looked at.
 
 ## Phase 7 — Hardening
 
@@ -223,4 +234,3 @@ Exit check: the load check passes, and a single sequence sent alone is timed exa
 
 - 56–58 kHz remotes: the TSOP38238 does not follow them even at 15 cm (phase 4), so their envelope has to be rebuilt from the TSMP98000 carrier pulses (merge pulses closer than two carrier periods), with a second RMT channel on GPIO14.
 - Long presses of `sony20`, `rca` and `rca38` overflow the RMT receiver (found in phase 5). Lowering the idle threshold is not enough for RCA: it must stay above the 9 ms NEC lead-in mark, while RCA's gap is 7.4 ms. Options: keep the entries recorded before the overflow instead of dropping them, or have the host ask for short presses.
-- Whether 20 concurrent sockets fit in RAM next to the RMT and raw pools, or the limits in the README have to shrink.

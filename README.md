@@ -58,8 +58,10 @@ core/       irdra-core: no_std, no hardware, tested on the host with `cargo test
   loopback    the bench loopback check: what to send, and how what comes back may differ
   key         queued keys, and the pool holding the frames of raw keys
   send        the send request, parsed straight into keys and pool frames
+  queue       the scheduler and the pool together: from a request to a job, to its outcome
   api         routes, JSON request and response types (serde-json-core), `serve`: request bytes → reply
 firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol knowledge
+  arbiter     the task that owns the transmitter: queued jobs in, outcomes back to who waits
   mux         CD74HC4067 select lines
   tx          RMT transmitter: frames out, carrier, timing between frames
   rx          RMT receiver + PCNT: frames in, carrier count
@@ -69,6 +71,7 @@ firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol know
 tools/      host scripts, Python standard library only
   irdra       client of the HTTP API, for the other tools
   loopback    the loopback check from a host, with more codes and the timings
+  load        a sequence on every channel at once: all sent, none cut short
   learn       learns a remote, key by key, into a JSON map
 ```
 
@@ -92,7 +95,7 @@ Everything that can be tested without a chip lives in `core/`; `firmware/` only 
 
 - **net**: runs the embassy-net stack (DHCP by default) and a fixed pool of HTTP worker tasks, one socket each.
 - **http workers**: parse a request into `core::api` types, validate it completely, then hand a job to the scheduler and await its completion signal.
-- **scheduler**: owns the transmitter and the mux; the only task that touches them.
+- **scheduler**: owns the transmitter and the mux; the only task that touches them. It runs in an interrupt, as the receiver's task does, over all the others, so that a frame starts on time while a long request is being parsed.
 - **learner**: owns the receivers; turns raw captures into reports and publishes them to the waiting `/learn` requests and `/events` subscribers.
 - **console**: the serial bench console, which calls the same entry points as the HTTP API.
 
@@ -145,13 +148,13 @@ Within a frame, timing is exact: the RMT peripheral plays the marks and spaces f
 Between frames, the arbiter waits on an embassy timer with 1 µs ticks.
 The spaces inside a frame are always far below the RMT's 15-bit limit (32 ms at 1 µs); the trailing gap is not sent to the RMT but waited on by the arbiter.
 
-A key is never cut mid-frame. Cancelling a lane drops its queued jobs and stops the running one after its current key.
+A key is never cut mid-frame. Cancelling a lane drops its queued jobs and stops the running one after its current key; if that was its last key, the job completes as usual. The key delay of a cancelled job is dropped with it: the next job on the lane waits only for the trailing gap of the last key.
 
 ### Receive path and learning
 
 The two receivers complement each other:
 
-- **TSOP38238** (GPIO5) outputs the demodulated envelope. The RMT receiver records it at 1 µs resolution in bursts that end after 15 ms of silence, and is re-armed at once. A burst is usually one frame; where the gap between frames is shorter (RCA's is 7.4 ms), the learner splits it at every space of 6 ms or more, longer than any space inside a frame of the known protocols.
+- **TSOP38238** (GPIO5) outputs the demodulated envelope. The RMT receiver records it at 1 µs resolution in bursts that end after 15.1 ms of silence (no protocol's gap), and is re-armed at once. A burst is usually one frame; where the gap between frames is shorter (RCA's is 7.4 ms), the learner splits it at every space of 6 ms or more, longer than any space inside a frame of the known protocols.
   It is tuned to 38 kHz and still works, with reduced range, from about 30 to 56 kHz.
 - **TSMP98000** (GPIO14) outputs one pulse per carrier cycle, 30–60 kHz. A PCNT unit counts the pulses of each frame; the count divided by the total mark time from the envelope gives the carrier frequency.
   The carrier is what tells apart protocols with identical timings, such as `rca` (58 kHz) and `rca38`.
@@ -177,7 +180,7 @@ JSON over HTTP/1.1, no authentication: the board belongs on a trusted network.
 | `POST /channels/{n}/cancel` | drop the lane's queued jobs and stop the running one after its current key |
 | `POST /learn?timeoutMs=10000` | reply with the next key press seen by the receivers |
 | `GET /events` | server-sent events: one `capture` event per key press, for learning sessions |
-| `GET /status` | firmware version, uptime, link, per-lane queue depth, counters |
+| `GET /status` | firmware version, uptime, link, jobs on each channel, counters |
 
 A send request:
 
@@ -199,7 +202,8 @@ Replies:
 
 - `200 {"id", "ok": true, "waitMs", "durationMs"}`: transmitted. `waitMs` is the time spent waiting for the transmitter, `durationMs` the time from the first frame to the end of the last.
 - `400`: malformed or invalid request (unknown protocol, field out of range, raw frame too long). Nothing was queued. The error names the key and the duration at fault, as in `keys[2]: raw: intro[4]: mark longer than 20000 us`.
-- `503`: the lane, the raw pool or the socket pool is full. Nothing was queued; retry later.
+- `413`: the request is over 8 KiB, head included. `431`: its head alone is over 1 KiB.
+- `503`: the lane or the raw pool is full, or the buffer for requests over 1 KiB is taken by another for more than 5 s. Nothing was queued; retry later.
 - `200 {"ok": false, "error": "cancelled"}`: the job was cancelled before it completed.
 
 `POST /channels/{n}/cancel` replies `200 {"ok": true, "cancelled": n}`, the number of jobs it ended.
@@ -237,7 +241,8 @@ Initial sizes, to be tuned once memory use is measured:
 | Limit | Value |
 | --- | --- |
 | keys per request | 32 |
-| jobs queued per lane | 4 |
+| jobs per lane, the running one included | 4 |
+| size of a request, head included | 8 KiB, enough for any raw key; over 1 KiB, one at a time is received |
 | durations per raw frame | 512 (the RMT memory of a channel) |
 | raw frames held at once, all lanes | 32 |
 | concurrent HTTP connections | 20 (16 waiting senders, plus status, learning and events) |
@@ -247,19 +252,20 @@ Initial sizes, to be tuned once memory use is measured:
 ### Testing
 
 - `core/` runs on the host: reference vectors for every encoder, encode → decode round trips for every protocol and field value, decoding with random timing jitter, and the scheduling policy driven by a simulated clock.
-- On the bench, with one channel's LED pointed at the receivers, a loopback check sends each protocol and compares the decoded capture with what was sent: see [Loopback check](#loopback-check).
+- On the bench, with one channel's LED pointed at the receivers, a loopback check sends each protocol and compares the decoded capture with what was sent: see [Loopback check](#loopback-check). A load check sends on all the channels at once: see [Load check](#load-check).
 
 ## Firmware
 
 Rust, bare metal on [esp-hal](https://github.com/esp-rs/esp-hal), in [firmware/](firmware/).
-For now it joins the network over DHCP, answers `GET /status`, transmits keys and captures them: `POST /channels/{n}/send` sends a request's keys on channel `n` and replies when they are out, `POST /learn` replies with the next key press the receivers see, and `GET /events` streams all of them.
-There is no queue yet: a request that arrives while another one is transmitting gets `503`, and `/cancel` answers `501`.
+For now it joins the network over DHCP, answers `GET /status`, transmits keys and captures them: `POST /channels/{n}/send` queues a request's keys on channel `n` and replies when they are out, `POST /channels/{n}/cancel` drops them, `POST /learn` replies with the next key press the receivers see, and `GET /events` streams all of them.
+Requests for different channels share the transmitter key by key. A client that disconnects before its reply does not cancel its job.
 
 ```sh
 curl http://<board address>/status
 # {"version":"0.1.0","uptimeMs":12345,"hostname":"irdra-123459","mac":"24:0a:c4:12:34:59",
 #  "link":{"up":true,"speedMbps":100,"duplex":"full"},
-#  "ipv4":{"address":"192.168.1.50","prefixLen":24,"gateway":"192.168.1.1"}}
+#  "ipv4":{"address":"192.168.1.50","prefixLen":24,"gateway":"192.168.1.1"},
+#  "queued":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}   jobs on each channel
 
 curl -X POST http://<board address>/channels/0/send -d '{"id":"power","keys":[{"code":"nec1:4:8"}]}'
 # {"id":"power","ok":true,"waitMs":1,"durationMs":67}
@@ -268,7 +274,7 @@ curl -N http://<board address>/events   # one event per key press, Ctrl+C to qui
 ```
 
 The address and hostname are logged on the console when DHCP completes.
-On the serial console, a number from 0 to 15 selects that channel on the mux (S0–S3, with SIG low), `send <channel> <code> [holdMs]` transmits one key, `learn` prints the next key press in full, and `loopback <channel>` runs the [loopback check](#loopback-check).
+On the serial console, a number from 0 to 15 selects that channel on the mux (S0–S3, with SIG low) until the next key is sent, `send <channel> <code> [holdMs]` transmits one key, `learn` prints the next key press in full, and `loopback <channel>` runs the [loopback check](#loopback-check).
 Every key press the receivers see is also logged on the console in one line, with its decoded code and carrier.
 
 ### Setup
@@ -356,3 +362,12 @@ tools/loopback.py <board address> -p nec1 -s 7  # one protocol, random codes fro
 It sends each protocol's lowest, highest and random codes, as a short press and held, and also checks the lead-in, the frame period and the toggle bit, then replays a capture as a raw key. It exits with an error if any check fails.
 
 `rca` is not checked: the TSOP38238 does not follow its 58 kHz carrier. The encoders and decoders being checked against each other are both the board's: that a real device accepts the codes is for a real device to say.
+
+### Load check
+
+```sh
+tools/load.py <board address>                # 10 keys on each channel, about a minute in all
+tools/load.py <board address> -c 5 -d 1000   # channel 5's LED at the receivers, 1 s between keys
+```
+
+It sends a sequence alone on a few channels, then one on all 16 at once: every one must complete, and none faster than it would alone. With a channel's LED at the receivers, as for the loopback check, every key of that channel must also come back whole and in order.

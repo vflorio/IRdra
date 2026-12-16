@@ -35,13 +35,6 @@ pub struct SendJob {
     pub key_delay_ms: u32,
 }
 
-impl SendJob {
-    /// Gives the frames of every key back to the pool, for a job the scheduler refused.
-    pub fn release(self, pool: &mut RawPool) {
-        self.keys.into_iter().for_each(|key| key.release(pool));
-    }
-}
-
 /// Why a send request was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SendError {
@@ -58,6 +51,8 @@ pub enum SendError {
     },
     /// The raw frames do not fit in the pool now: retry later.
     PoolFull,
+    /// The channel's queue is full: retry later.
+    LaneFull,
 }
 
 /// What is wrong with one key.
@@ -76,7 +71,7 @@ pub enum KeyError {
 impl SendError {
     /// Whether the client may retry the same request later (`503`), rather than fix it (`400`).
     pub fn is_busy(&self) -> bool {
-        matches!(self, Self::PoolFull)
+        matches!(self, Self::PoolFull | Self::LaneFull)
     }
 }
 
@@ -91,6 +86,7 @@ impl fmt::Display for SendError {
             Self::KeyDelayTooLong => write!(f, "keyDelayMs over {KEY_DELAY_MAX_MS}"),
             Self::Key { index, error } => write!(f, "keys[{index}]: {error}"),
             Self::PoolFull => write!(f, "no room for the raw frames ({RAW_SLOTS} at once on the board), retry later"),
+            Self::LaneFull => f.write_str("the channel's queue is full, retry later"),
         }
     }
 }
@@ -359,6 +355,10 @@ mod tests {
     use super::*;
     use crate::key::RawKey;
 
+    fn release(job: SendJob, pool: &mut RawPool) {
+        job.keys.into_iter().for_each(|key| key.release(pool));
+    }
+
     fn parse(body: &str) -> (Result<SendJob, SendError>, RawPool) {
         let mut pool = RawPool::new();
         let parsed = parse_send(body.as_bytes(), &mut pool);
@@ -407,7 +407,7 @@ mod tests {
         assert_eq!((pool.frame(intro).durations(), pool.frame(intro).gap_us()), (&[9000, 4500, 560][..], 40_000));
         assert_eq!(pool.frame(repeat).gap_us(), 96_000);
         assert_eq!(job.keys.iter().nth(2).unwrap().hold_ms, 300);
-        job.release(&mut pool);
+        release(job, &mut pool);
         assert_eq!(pool.free_slots(), RAW_SLOTS);
     }
 
@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(pool.free_slots(), 0);
         let error = parse_send(format!(r#"{{"keys":[{frame}]}}"#).as_bytes(), &mut pool).unwrap_err();
         assert!(error.is_busy());
-        held.0.release(&mut pool);
+        release(held.0, &mut pool);
         assert_eq!(pool.free_slots(), RAW_SLOTS / 2);
         // A request that runs out halfway gives back what it took.
         let too_big = format!(r#"{{"keys":[{}]}}"#, [frame; RAW_SLOTS / 4 + 1].join(","));

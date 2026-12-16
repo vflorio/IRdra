@@ -5,6 +5,7 @@
 
 #![no_std]
 
+pub mod arbiter;
 pub mod learn;
 pub mod mux;
 pub mod net;

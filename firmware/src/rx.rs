@@ -2,9 +2,9 @@
 //! TSMP98000's carrier pulses on GPIO14, counted by PCNT unit 0.
 //!
 //! The RMT records one burst at a time, at 1 µs, until 15 ms pass without an edge. The receiver
-//! task turns the entries into durations, re-arms the RMT at once, and hands the burst to the
-//! learner through one of a few shared buffers: it never waits for the learner, so a slow
-//! learner costs bursts (logged), never a late re-arm.
+//! task turns the entries into durations, hands them to the learner through one of a few shared
+//! buffers, and re-arms the RMT: it never waits for the learner, so a slow learner costs bursts
+//! (logged), never a late re-arm. It runs in an interrupt, so no other task delays it either.
 
 use core::cell::RefCell;
 
@@ -31,7 +31,11 @@ const TICK_HZ: u32 = 1_000_000;
 
 /// Silence that ends a burst, in ticks. Any gap of 6 ms or more splits frames later, so this only
 /// decides how many frames a burst holds.
-const IDLE_TICKS: u16 = 15_000;
+///
+/// It must not be a gap some protocol uses: a frame that starts just as the RMT stops is lost. Only
+/// Sony's gaps come near, all multiples of 0.6 ms, 15.0 and 15.6 among them, which the TSOP shortens
+/// by up to about 0.2 ms: on the bench, 15.1 and 15.2 ms lose nothing, 15.0 and 15.3 ms most of them.
+const IDLE_TICKS: u16 = 15_100;
 
 /// Pulses shorter than this are ignored by the RMT, in source clock cycles: 255 is the maximum,
 /// about 3.2 µs at 80 MHz.
@@ -73,6 +77,9 @@ pub struct Receiver {
     pcnt: Unit<'static, 0>,
     pulses: &'static mut [PulseCode; PULSES_MAX],
 }
+
+// SAFETY: as for `Transmitter`: the receiver's executor runs on the core that configured the channel.
+unsafe impl Send for Receiver {}
 
 impl Receiver {
     /// Configures `creator`, an RMT channel with the three after it free, on `envelope` (the

@@ -3,15 +3,16 @@
 //!
 //! Every decision is made in `irdra-core`; the tasks here only move bytes:
 //!
-//! - `console`: UART bytes into the line editor, commands onto the transmitter and the learner;
+//! - `arbitrate`: the keys of every queued job onto the transmitter, in the scheduler's order;
+//! - `console`: UART bytes into the line editor, commands onto the queue and the learner;
 //! - `receiver`: the RMT's bursts from the TSOP and the PCNT's carrier pulses, to the learner;
 //! - `learner`: bursts into key presses, each decoded, logged and kept for `/learn` and
 //!   `/events`;
 //! - `net_runner`: the embassy-net stack over the EMAC;
 //! - `net_watch`: logs the DHCP address as it comes and goes;
 //! - `http_worker`, [`HTTP_WORKERS`] of them: one TCP socket each, request bytes into
-//!   `api::serve`, its reply back out; a send request is transmitted by the worker itself, while
-//!   it holds the transmitter.
+//!   `api::serve`, its reply back out; a send request goes to the queue, and its worker waits for
+//!   the job to end.
 
 #![no_std]
 #![no_main]
@@ -29,6 +30,8 @@ use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_net::tcp::{self, TcpSocket};
 use embassy_net::{DhcpConfig, Runner, StackResources, StaticConfigV4};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, with_timeout};
 use esp_backtrace as _;
 use esp_hal::Async;
@@ -37,6 +40,7 @@ use esp_hal::efuse;
 use esp_hal::ethernet::clock::ApllClock;
 use esp_hal::ethernet::{Ethernet, EthernetDmaStorage, RmiiPinBundle};
 use esp_hal::gpio::{Level, Output, OutputConfig};
+use esp_hal::interrupt::Priority;
 use esp_hal::pcnt::Pcnt;
 use esp_hal::peripherals::Peripherals;
 use esp_hal::rmt::{PulseCode, Rmt};
@@ -45,21 +49,23 @@ use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{self, Uart};
 use esp_println::{print, println};
+use esp_rtos::embassy::InterruptExecutor;
 use irdra::Mux;
+use irdra::arbiter::{self, Client};
 use irdra::learn::{self, LEARNED};
 use irdra::net::SoftTxChecksums;
 use irdra::phy::{self, BoardPhy};
 use irdra::rx::{self, Receiver};
-use irdra::tx::{RawPoolLock, Transmitter, TxError, TxLock, TxMemory};
+use irdra::tx::{Transmitter, TxMemory};
 use irdra_core::api::{self, Served};
 use irdra_core::capture::Grouper;
 use irdra_core::console::{Command, CommandError, Edit, LOOPBACK_USAGE, Line, LineEditor, SEND_USAGE, parse_command};
 use irdra_core::history::History;
-use irdra_core::http::HttpError;
-use irdra_core::key::RawPool;
+use irdra_core::http::{HttpError, Limits};
 use irdra_core::loopback::{self, Mismatch, Seen};
 use irdra_core::net::{Identity, Ipv4Config};
 use irdra_core::sched::Outcome;
+use irdra_core::send::{Id, SendError};
 use irdra_core::status::BoardStatus;
 use irdra_core::{Channel, Code};
 use log::{error, info, warn};
@@ -85,8 +91,14 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const EVENTS_KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(15);
 /// TCP receive and transmit buffers of each worker's socket.
 const SOCKET_BUFFER: usize = 1024;
-/// Largest request, head and body.
-const REQUEST_MAX: usize = 1024;
+/// Request buffer of each worker, for the head and the bodies that fit after it.
+const REQUEST_BUFFER: usize = 1024;
+/// The buffer for larger requests, shared: room for any raw key (two frames of 512 durations of up
+/// to five digits, and its head) or a sequence of shorter ones.
+const LARGE_REQUEST_BUFFER: usize = 8 * 1024;
+const REQUEST_LIMITS: Limits = Limits { head: REQUEST_BUFFER, total: LARGE_REQUEST_BUFFER };
+/// How long a request waits for the shared buffer, held only while a body arrives and is parsed.
+const LARGE_REQUEST_WAIT: Duration = Duration::from_secs(5);
 /// Largest response, head and body.
 const RESPONSE_MAX: usize = 1024;
 /// Sockets in the stack: one per HTTP worker, plus DHCP.
@@ -113,34 +125,44 @@ unsafe impl Sync for NetResources {}
 struct WorkerBuffers {
     rx: [u8; SOCKET_BUFFER],
     tx: [u8; SOCKET_BUFFER],
-    request: [u8; REQUEST_MAX],
+    request: [u8; REQUEST_BUFFER],
     response: [u8; RESPONSE_MAX],
 }
 
-/// The 80 KiB of worker buffers live in `dram2`, the RAM the bootloader leaves free once the
-/// application runs (96 KiB), which keeps the main DRAM for the statics and the stack. That RAM is
-/// not initialised at boot: [`worker_buffers`] zeroes it.
-#[esp_hal::ram(reclaimed)]
-static mut WORKER_BUFFERS: MaybeUninit<[WorkerBuffers; HTTP_WORKERS]> = MaybeUninit::uninit();
+/// The memory of the HTTP server.
+struct HttpMemory {
+    workers: [WorkerBuffers; HTTP_WORKERS],
+    large_request: [u8; LARGE_REQUEST_BUFFER],
+}
 
-/// The worker buffers, zeroed; may be taken once.
-fn worker_buffers() -> &'static mut [WorkerBuffers; HTTP_WORKERS] {
+type LargeRequestLock = Mutex<CriticalSectionRawMutex, &'static mut [u8; LARGE_REQUEST_BUFFER]>;
+static LARGE_REQUEST: StaticCell<LargeRequestLock> = StaticCell::new();
+
+/// The 88 KiB of HTTP buffers live in `dram2`, the RAM the bootloader leaves free once the
+/// application runs (96 KiB), which keeps the main DRAM for the statics and the stack. That RAM is
+/// not initialised at boot: [`http_memory`] zeroes it.
+#[esp_hal::ram(reclaimed)]
+static mut HTTP_MEMORY: MaybeUninit<HttpMemory> = MaybeUninit::uninit();
+
+/// The HTTP buffers, zeroed; may be taken once.
+fn http_memory() -> &'static mut HttpMemory {
     static TAKEN: AtomicBool = AtomicBool::new(false);
-    assert!(!TAKEN.swap(true, Ordering::Relaxed), "worker buffers taken twice");
+    assert!(!TAKEN.swap(true, Ordering::Relaxed), "HTTP memory taken twice");
     // SAFETY: taken once, as checked just above, so this is the only reference to the static. All
-    // zero bytes are a valid `WorkerBuffers`, which holds only byte arrays.
+    // zero bytes are a valid `HttpMemory`, which holds only byte arrays.
     unsafe {
         // `MaybeUninit<T>` has the layout of `T`.
-        let buffers = (&raw mut WORKER_BUFFERS).cast::<[WorkerBuffers; HTTP_WORKERS]>();
-        buffers.write_bytes(0, 1);
-        &mut *buffers
+        let memory = (&raw mut HTTP_MEMORY).cast::<HttpMemory>();
+        memory.write_bytes(0, 1);
+        &mut *memory
     }
 }
 
-/// The raw frames of the keys accepted and not yet sent (about 33 KiB).
-static RAW_POOL: RawPoolLock = RawPoolLock::new(RawPool::new());
-static TX: StaticCell<TxLock> = StaticCell::new();
-/// The transmitter's job, signal and RMT entries (about 3.5 KiB).
+/// Runs the arbiter and the receiver in an interrupt, over every other task: a frame must start on
+/// time, and the receiver be ready for the next, even while a long request is being parsed. Its priority is that of the peripherals' interrupts, so it never cuts
+/// into the RMT's.
+static IR_EXECUTOR: StaticCell<InterruptExecutor<1>> = StaticCell::new();
+/// The transmitter's signal and RMT entries (about 3 KiB).
 static TX_MEMORY: ConstStaticCell<TxMemory> = ConstStaticCell::new(TxMemory::new());
 /// The receiver's RMT entries (1 KiB), and the learner's grouper (two presses, about 4 KiB).
 static RX_PULSES: ConstStaticCell<[PulseCode; rx::PULSES_MAX]> =
@@ -184,8 +206,10 @@ fn boot(spawner: Spawner, p: Peripherals) {
     let rmt = Rmt::new(p.RMT, Rate::from_mhz(80)).expect("RMT clock").into_async();
     let source_hz = rmt.frequency().as_hz();
     let tx = Transmitter::new(rmt.channel0, p.GPIO4, mux, source_hz, TX_MEMORY.take()).expect("RMT channel 0");
-    let tx = &*TX.init(TxLock::new(tx));
-    spawner.spawn(console(uart.into_async(), tx).expect("console task"));
+    let ir_spawner = IR_EXECUTOR.init(InterruptExecutor::new(p.FROM_CPU_INTR1)).start(Priority::Priority1);
+    ir_spawner.spawn(arbitrate(tx).expect("arbiter task"));
+    let [console_client, http_clients @ ..] = arbiter::clients();
+    spawner.spawn(console(uart.into_async(), console_client).expect("console task"));
 
     // The TSOP's envelope (GPIO5) on RMT channel 4, whose 4 memory blocks follow the transmitter's;
     // the TSMP98000's carrier pulses (GPIO14) on PCNT unit 0.
@@ -193,7 +217,7 @@ fn boot(spawner: Spawner, p: Peripherals) {
     let receiver =
         Receiver::new(rmt.channel4, p.GPIO5, pcnt.unit0, p.GPIO14, source_hz, RX_PULSES.take()).expect("RMT channel 4");
     rx::init_buffers();
-    spawner.spawn(receive(receiver).expect("receiver task"));
+    ir_spawner.spawn(receive(receiver).expect("receiver task"));
     spawner.spawn(learner(GROUPER.take()).expect("learner task"));
 
     let phy = BoardPhy::new(Output::new(p.GPIO12, Level::Low, out));
@@ -209,7 +233,7 @@ fn boot(spawner: Spawner, p: Peripherals) {
         mdio: p.GPIO18,
     };
     match Ethernet::new(p.ETH, DMA_STORAGE.take(), identity.mac.octets(), phy, pins) {
-        Ok(eth) => start_network(spawner, SoftTxChecksums(eth.into_async()), identity, tx),
+        Ok(eth) => start_network(spawner, SoftTxChecksums(eth.into_async()), identity, http_clients),
         // The console still works without the network, for bench checks.
         Err(e) => error!("Ethernet init failed, running without network: {e:?}"),
     }
@@ -222,7 +246,7 @@ fn base_mac() -> [u8; 6] {
     mac
 }
 
-fn start_network(spawner: Spawner, eth: Eth, identity: &'static Identity, tx: &'static TxLock) {
+fn start_network(spawner: Spawner, eth: Eth, identity: &'static Identity, clients: [Client; HTTP_WORKERS]) {
     let mut dhcp = DhcpConfig::default();
     dhcp.hostname = heapless::String::try_from(identity.hostname.as_str()).ok();
     let rng = Rng::new();
@@ -231,9 +255,17 @@ fn start_network(spawner: Spawner, eth: Eth, identity: &'static Identity, tx: &'
 
     spawner.spawn(net_runner(runner).expect("net runner task"));
     spawner.spawn(net_watch(stack).expect("net watch task"));
-    for buffers in worker_buffers() {
-        spawner.spawn(http_worker(stack, identity, tx, buffers).expect("HTTP worker task"));
+    let HttpMemory { workers, large_request } = http_memory();
+    let large = &*LARGE_REQUEST.init(Mutex::new(large_request));
+    for (client, buffers) in clients.into_iter().zip(workers) {
+        let worker = Worker { board: Board { stack, identity }, large, client };
+        spawner.spawn(http_worker(worker, buffers).expect("HTTP worker task"));
     }
+}
+
+#[embassy_executor::task]
+async fn arbitrate(tx: Transmitter) -> ! {
+    arbiter::run(tx).await
 }
 
 #[embassy_executor::task]
@@ -268,44 +300,50 @@ fn ipv4_config(cfg: &StaticConfigV4) -> Ipv4Config {
     Ipv4Config { address: cfg.address.address(), prefix_len: cfg.address.prefix_len(), gateway: cfg.gateway }
 }
 
-fn board_status(stack: Stack, identity: &Identity) -> BoardStatus<'_> {
-    BoardStatus {
-        version: VERSION,
-        uptime_ms: Instant::now().as_millis(),
-        identity,
-        link: phy::link_status(),
-        ipv4: stack.config_v4().as_ref().map(ipv4_config),
+/// What `/status` reports on.
+#[derive(Clone, Copy)]
+struct Board {
+    stack: Stack,
+    identity: &'static Identity,
+}
+
+impl Board {
+    async fn status(self) -> BoardStatus<'static> {
+        BoardStatus {
+            version: VERSION,
+            uptime_ms: Instant::now().as_millis(),
+            identity: self.identity,
+            link: phy::link_status(),
+            ipv4: self.stack.config_v4().as_ref().map(ipv4_config),
+            queued: arbiter::depths().await,
+        }
     }
 }
 
+/// What an HTTP worker works with, besides its buffers.
+struct Worker {
+    board: Board,
+    large: &'static LargeRequestLock,
+    client: Client,
+}
+
 #[embassy_executor::task(pool_size = HTTP_WORKERS)]
-async fn http_worker(
-    stack: Stack,
-    identity: &'static Identity,
-    tx: &'static TxLock,
-    buffers: &'static mut WorkerBuffers,
-) -> ! {
+async fn http_worker(mut worker: Worker, buffers: &'static mut WorkerBuffers) -> ! {
     loop {
-        connection(stack, identity, tx, buffers).await;
+        connection(&mut worker, buffers).await;
     }
 }
 
 /// Waits for a client, serves its request and hangs up.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "clippy adds up every temporary of the request handling awaited here, each future \
-    counted more than once: about 2.2 KiB, while the whole worker future is about 540 bytes \
-    (`-Zprint-type-sizes`); the large values (jobs, signals, presses) are all in statics"
-)]
-async fn connection(stack: Stack, identity: &Identity, tx: &TxLock, buffers: &mut WorkerBuffers) {
-    let WorkerBuffers { rx, tx: tx_buffer, request, response } = buffers;
-    let mut socket = TcpSocket::new(stack, rx, tx_buffer);
+async fn connection(worker: &mut Worker, buffers: &mut WorkerBuffers) {
+    let WorkerBuffers { rx, tx, request, response } = buffers;
+    let mut socket = TcpSocket::new(worker.board.stack, rx, tx);
     socket.set_timeout(Some(HTTP_TIMEOUT));
     if let Err(e) = socket.accept(HTTP_PORT).await {
         log_accept_failed(e);
         return;
     }
-    if let Err(e) = exchange(&mut socket, request, response, tx, || board_status(stack, identity)).await {
+    if let Err(e) = exchange(&mut socket, request, response, worker).await {
         log_dropped(e);
     }
     hang_up(&mut socket).await;
@@ -321,55 +359,139 @@ fn log_dropped(e: ConnError) {
     info!("HTTP connection dropped: {e:?}");
 }
 
-/// Reads one request and writes its reply; all the deciding is done by `api::serve`.
-async fn exchange<'a>(
-    socket: &mut TcpSocket<'_>,
-    request: &mut [u8],
-    response: &mut [u8],
-    tx: &TxLock,
-    board: impl Fn() -> BoardStatus<'a>,
-) -> Result<(), ConnError> {
-    let mut len = 0;
-    loop {
-        // `serve` refuses a request as soon as it cannot fit, so there is always room here.
-        let n = read(socket, &mut request[len..]).await?;
-        if n == 0 {
-            return Ok(()); // closed before a complete request
-        }
-        len += n;
-        match api::serve(&request[..len], request.len(), &board(), response) {
-            Served::NeedMore => {}
-            served => return respond(socket, served, response, tx).await,
+/// What is left to do for a request once it has been received, and its job queued if it is one.
+enum Work {
+    /// Send the first `n` bytes of the response.
+    Reply(usize),
+    /// Wait for the job to end, then reply.
+    Job {
+        lane: Channel,
+        id: Option<Id>,
+    },
+    Learn {
+        timeout_ms: u32,
+    },
+    Events,
+    /// Hang up: the client closed before its request was complete, or no reply fits.
+    Nothing,
+    /// The request is larger than the buffer: receive the rest in the shared one.
+    Larger,
+}
+
+impl From<Served<'static>> for Work {
+    fn from(served: Served<'static>) -> Self {
+        match served {
+            Served::Reply(n) => Self::Reply(n),
+            _ => Self::Nothing,
         }
     }
 }
 
-/// Does what `serve` decided and writes the reply.
+/// Reads one request and writes its reply; all the deciding is done by `api::serve`.
 #[expect(
     clippy::large_stack_frames,
-    reason = "as for `connection`: the future of `exchange`, which holds this one, is 480 bytes"
+    reason = "clippy adds up every temporary of the request handling awaited here, each future \
+    counted more than once, while the whole worker future is 480 bytes (`-Zprint-type-sizes`); the \
+    large values (jobs, signals, presses) are all in statics"
 )]
-async fn respond(
+async fn exchange(
     socket: &mut TcpSocket<'_>,
-    served: Served<'_>,
+    request: &mut [u8],
     response: &mut [u8],
-    tx: &TxLock,
+    worker: &mut Worker,
 ) -> Result<(), ConnError> {
+    let mut len = 0;
+    let mut work = receive_request(socket, request, &mut len, response, worker).await?;
+    if let Work::Larger = work {
+        work = receive_large_request(socket, &request[..len], response, worker).await?;
+    }
     // The work may outlast HTTP_TIMEOUT: see there. `write_all` turns it back on.
     socket.set_timeout(None);
-    let served = match served {
-        Served::Send { lane, body } => send(tx, lane, body, response).await,
-        Served::Cancel { .. } => {
-            api::reply_error(HttpError::NotImplemented("cancel comes with the queue of phase 6"), response)
+    let len = match work {
+        Work::Reply(n) => n,
+        Work::Job { lane, id } => {
+            let outcome = worker.client.ended().await;
+            log_job(lane, id.as_deref(), outcome);
+            let Served::Reply(n) = api::reply_sent(id.as_deref(), outcome, response) else { return Ok(()) };
+            n
         }
-        Served::Learn { timeout_ms } => return learn_reply(socket, timeout_ms, response).await,
-        Served::Events => return events(socket, response).await,
-        served => served,
+        Work::Learn { timeout_ms } => return learn_reply(socket, timeout_ms, response).await,
+        Work::Events => return events(socket, response).await,
+        Work::Nothing | Work::Larger => return Ok(()),
     };
-    match served {
-        Served::Reply(n) => write_all(socket, &response[..n]).await.map_err(ConnError::Tcp),
-        _ => Ok(()),
+    write_all(socket, &response[..len]).await.map_err(ConnError::Tcp)
+}
+
+/// Receives the rest of a request whose first bytes are `received` in the shared buffer.
+async fn receive_large_request(
+    socket: &mut TcpSocket<'_>,
+    received: &[u8],
+    response: &mut [u8],
+    worker: &mut Worker,
+) -> Result<Work, ConnError> {
+    let Ok(mut buffer) = with_timeout(LARGE_REQUEST_WAIT, worker.large.lock()).await else {
+        let busy = HttpError::Unavailable("another large request is being received, retry later");
+        return Ok(api::reply_error(busy, response).into());
+    };
+    let mut len = copy_piece(received, &mut **buffer);
+    // Bounded as a whole: a slow client must not keep the buffer from the others.
+    with_timeout(HTTP_TIMEOUT, receive_request(socket, &mut **buffer, &mut len, response, worker))
+        .await
+        .map_err(|_| ConnError::Idle)?
+}
+
+/// Receives a request into `buffer`, where its first `len` bytes already are, and does what needs
+/// the request: queueing a job.
+async fn receive_request(
+    socket: &mut TcpSocket<'_>,
+    buffer: &mut [u8],
+    len: &mut usize,
+    response: &mut [u8],
+    worker: &mut Worker,
+) -> Result<Work, ConnError> {
+    loop {
+        match api::serve(&buffer[..*len], REQUEST_LIMITS, &worker.board.status().await, response) {
+            Served::NeedMore { size } if size > buffer.len() => return Ok(Work::Larger),
+            Served::NeedMore { .. } => {}
+            Served::Send { lane, body } => {
+                return Ok(match worker.client.send(lane, body).await {
+                    Ok(id) => Work::Job { lane, id },
+                    Err(e) => api::reply_send_error(&e, response).into(),
+                });
+            }
+            Served::Cancel { lane } => {
+                let jobs = arbiter::cancel(lane).await;
+                log_cancelled(lane, jobs);
+                return Ok(api::reply_cancelled(jobs, response).into());
+            }
+            Served::Learn { timeout_ms } => return Ok(Work::Learn { timeout_ms }),
+            Served::Events => return Ok(Work::Events),
+            Served::Reply(n) => return Ok(Work::Reply(n)),
+            Served::Abort => return Ok(Work::Nothing),
+        }
+        let n = read(socket, &mut buffer[*len..]).await?;
+        if n == 0 {
+            return Ok(Work::Nothing);
+        }
+        *len += n;
     }
+}
+
+fn log_job(lane: Channel, id: Option<&str>, outcome: Outcome) {
+    let id = id.unwrap_or("-");
+    let ms = |us: u64| us / 1000;
+    match outcome {
+        Outcome::Sent { wait_us, duration_us } => {
+            info!("sent {id} on {lane}: waited {} ms, took {} ms", ms(wait_us), ms(duration_us));
+        }
+        Outcome::Cancelled => info!("{id} on {lane} cancelled"),
+        // The arbiter logged why.
+        Outcome::Failed => {}
+    }
+}
+
+fn log_cancelled(lane: Channel, jobs: usize) {
+    info!("cancelled {jobs} jobs on {lane}");
 }
 
 /// Serves `POST /learn`: waits for the next key press, then sends its capture.
@@ -450,34 +572,6 @@ fn copy_piece(from: &[u8], to: &mut [u8]) -> usize {
     n
 }
 
-/// Serves `POST /channels/{lane}/send`: parses the body into a job and transmits it, replying
-/// once it is over. No queue until phase 6: `503` while the transmitter is taken.
-async fn send(tx: &TxLock, lane: Channel, body: &[u8], response: &mut [u8]) -> Served<'static> {
-    let Ok(mut tx) = tx.try_lock() else { return api::reply_lane_full(response) };
-    let id = match tx.accept(body, &mut *RAW_POOL.lock().await) {
-        Ok(id) => id,
-        Err(e) => return api::reply_send_error(&e, response),
-    };
-    let sent = tx.run_job(lane, &RAW_POOL).await;
-    reply_sent(lane, id.as_deref(), sent, response)
-}
-
-fn reply_sent(lane: Channel, id: Option<&str>, sent: Result<Outcome, TxError>, response: &mut [u8]) -> Served<'static> {
-    match sent {
-        Ok(outcome) => {
-            if let Outcome::Sent { wait_us, duration_us } = outcome {
-                let ms = |us: u64| us / 1000;
-                info!("sent {} on {lane}: waited {} ms, took {} ms", id.unwrap_or("-"), ms(wait_us), ms(duration_us));
-            }
-            api::reply_sent(id, outcome, response)
-        }
-        Err(e) => {
-            error!("send on {lane} failed: {e:?}");
-            api::reply_error(HttpError::Internal("transmission failed, see the board's log"), response)
-        }
-    }
-}
-
 /// Writes a reply, or the last part of one, and waits until the client has it all.
 async fn write_all(socket: &mut TcpSocket<'_>, bytes: &[u8]) -> Result<(), tcp::Error> {
     write(socket, bytes).await?;
@@ -520,17 +614,13 @@ async fn hang_up(socket: &mut TcpSocket<'_>) {
 }
 
 #[embassy_executor::task]
-async fn console(uart: Uart<'static, Async>, tx: &'static TxLock) -> ! {
-    converse(uart, tx).await
+async fn console(uart: Uart<'static, Async>, mut client: Client) -> ! {
+    converse(uart, &mut client).await
 }
 
 /// Reads lines from the terminal and runs them, forever.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "as for `connection`: the future of the whole console task is about 590 bytes"
-)]
-async fn converse(mut uart: Uart<'static, Async>, tx: &TxLock) -> ! {
-    greet(tx.lock().await.selected());
+async fn converse(mut uart: Uart<'static, Async>, client: &mut Client) -> ! {
+    greet();
     let mut editor = LineEditor::default();
     let mut bytes = [0u8; 16];
     loop {
@@ -544,19 +634,19 @@ async fn converse(mut uart: Uart<'static, Async>, tx: &TxLock) -> ! {
         };
         for &byte in &bytes[..n] {
             if let Some(line) = echo(editor.feed(byte)) {
-                run(&line, tx).await;
+                run(&line, client).await;
             }
         }
     }
 }
 
 // As for the HTTP workers, the printing is kept out of the async functions.
-fn greet(selected: Channel) {
+fn greet() {
     println!(
         "Type a channel 0-{} to select it, {SEND_USAGE}, learn, or {LOOPBACK_USAGE}, and press Enter.",
         Channel::COUNT - 1
     );
-    info!("selected {selected}");
+    log_selected(Channel::FIRST);
 }
 
 /// Shows a typed byte on the terminal; returns the line when Enter submits it.
@@ -574,21 +664,15 @@ fn echo(edit: Edit) -> Option<Line> {
     None
 }
 
-/// Runs a console command; a send waits for the transmitter, if an HTTP request holds it.
-#[expect(
-    clippy::large_stack_frames,
-    reason = "as for `connection`: the future of the whole console task is about 590 bytes"
-)]
-async fn run(line: &str, tx: &TxLock) {
+/// Runs a console command; a send is queued behind the HTTP requests for its channel.
+async fn run(line: &str, client: &mut Client) {
     match parse_command(line) {
         Ok(Command::Select(ch)) => {
-            tx.lock().await.select(ch);
+            arbiter::select(ch);
             log_selected(ch);
         }
         Ok(Command::Send { lane, code, hold_ms }) => {
-            let mut tx = tx.lock().await;
-            tx.accept_key(code, hold_ms);
-            let sent = tx.run_job(lane, &RAW_POOL).await;
+            let sent = send_key(client, lane, code, hold_ms).await;
             log_console_send(lane, code, hold_ms, sent);
         }
         Ok(Command::Learn) => {
@@ -599,21 +683,26 @@ async fn run(line: &str, tx: &TxLock) {
                 None => log_no_capture(),
             }
         }
-        Ok(Command::Loopback(lane)) => loop_back(tx, lane).await,
+        Ok(Command::Loopback(lane)) => loop_back(client, lane).await,
         Err(e) => log_command_error(line, e),
     }
 }
 
+/// Sends one key and waits for its end.
+async fn send_key(client: &mut Client, lane: Channel, code: Code, hold_ms: u32) -> Result<Outcome, SendError> {
+    client.send_key(lane, code, hold_ms).await?;
+    Ok(client.ended().await)
+}
+
 /// Sends every protocol on `lane`, whose LED must be at the receivers, and compares what the
-/// learner sees with what was sent. Holds the transmitter throughout.
-async fn loop_back(tx: &TxLock, lane: Channel) {
-    let mut tx = tx.lock().await;
+/// learner sees with what was sent. Nothing else may be sent on `lane` meanwhile.
+async fn loop_back(client: &mut Client, lane: Channel) {
     let mut failed = 0;
     for code in loopback::codes() {
         let after = learn::latest().await;
-        tx.accept_key(code, loopback::HOLD_MS);
-        if let Err(e) = tx.run_job(lane, &RAW_POOL).await {
-            log_console_send(lane, code, loopback::HOLD_MS, Err(e));
+        let sent = send_key(client, lane, code, loopback::HOLD_MS).await;
+        if !matches!(sent, Ok(Outcome::Sent { .. })) {
+            log_console_send(lane, code, loopback::HOLD_MS, sent);
             failed += 1;
             continue;
         }
@@ -660,13 +749,14 @@ fn log_selected(ch: Channel) {
     info!("selected {ch}");
 }
 
-fn log_console_send(lane: Channel, code: Code, hold_ms: u32, sent: Result<Outcome, TxError>) {
+fn log_console_send(lane: Channel, code: Code, hold_ms: u32, sent: Result<Outcome, SendError>) {
     match sent {
         Ok(Outcome::Sent { duration_us, .. }) => {
             info!("sent {code} on {lane}, held {hold_ms} ms: {} ms of frames", duration_us / 1000);
         }
         Ok(Outcome::Cancelled) => warn!("send of {code} on {lane} cancelled"),
-        Err(e) => error!("send of {code} on {lane} failed: {e:?}"),
+        Ok(Outcome::Failed) => error!("send of {code} on {lane} failed"),
+        Err(e) => warn!("send of {code} on {lane} refused: {e}"),
     }
 }
 

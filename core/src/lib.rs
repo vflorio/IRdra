@@ -19,6 +19,7 @@ pub mod http;
 pub mod key;
 pub mod loopback;
 pub mod net;
+pub mod queue;
 pub mod sched;
 pub mod send;
 pub mod signal;

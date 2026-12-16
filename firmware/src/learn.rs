@@ -64,8 +64,7 @@ fn push(grouper: &mut Grouper, filled: Filled) -> bool {
 }
 
 async fn publish(press: &Press) {
-    let (from, until) = tx::last_transmission();
-    let report = Report::new(press, press.overlaps(from, until));
+    let report = Report::new(press, tx::overlaps(press));
     log_report(&report);
     if let Err(e) = LEARNED.lock().await.record(&report) {
         warn!("capture not published: {e:?}");

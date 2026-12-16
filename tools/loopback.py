@@ -47,6 +47,8 @@ class Protocol:
     # What a short press decodes to: only the repeats tell nec2 from nec1 and necx1 from necx2.
     short_as: str | None = None
     toggle: bool = False
+    # Codes always sent: those whose gap is near the silence that ends a burst in the receiver.
+    always: tuple[tuple[int, int, int], ...] = ()
 
 
 PROTOCOLS = [
@@ -58,7 +60,8 @@ PROTOCOLS = [
     Protocol("rc6", 255, False, 255, 36_000, (2664, 888), period_us=107_000, toggle=True),
     Protocol("sony12", 31, False, 127, 40_000, (2400, 600), period_us=45_000),
     Protocol("sony15", 255, False, 127, 40_000, (2400, 600), period_us=45_000),
-    Protocol("sony20", 31, True, 127, 40_000, (2400, 600), period_us=45_000),
+    Protocol("sony20", 31, True, 127, 40_000, (2400, 600), period_us=45_000,
+             always=((1, 15, 0), (1, 31, 0))),
     Protocol("panasonic", 255, True, 255, 37_000, (3456, 1728), gap_us=74_736),
     Protocol("jvc", 255, False, 255, 38_000, (8400, 4200), period_us=59_080),
     Protocol("rca38", 15, False, 255, 38_700, (3680, 3680), gap_us=7_360),
@@ -66,9 +69,10 @@ PROTOCOLS = [
 
 
 def codes(protocol, count, rng):
-    """Codes as (device, subdevice or None, function): all bits clear, all set, and random ones."""
+    """Codes as (device, subdevice or None, function): all bits clear, all set, those to always send,
+    and random ones."""
     limits = (protocol.device_max, 255, protocol.function_max)
-    picked = [(0, 0, 0), limits] + [tuple(rng.randint(0, limit) for limit in limits) for _ in range(count)]
+    picked = [(0, 0, 0), limits, *protocol.always] + [tuple(rng.randint(0, limit) for limit in limits) for _ in range(count)]
     return [(d, s if protocol.subdevice else None, f) for d, s, f in picked]
 
 

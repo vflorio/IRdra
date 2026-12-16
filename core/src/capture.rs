@@ -343,6 +343,48 @@ fn sum(durations: &[u16]) -> u32 {
     durations.iter().map(|&d| u32::from(d)).sum()
 }
 
+/// Keys of the board remembered by [`Transmissions`].
+const TRANSMISSIONS: usize = 16;
+
+/// When the board last transmitted, which its own receivers may have seen.
+///
+/// A press is only published once 250 ms of silence have ended it, and by then the board may have
+/// sent several keys on other channels: so the last [`TRANSMISSIONS`] are kept, not just one.
+#[derive(Debug)]
+pub struct Transmissions {
+    /// First and last mark of each key, in microseconds since boot.
+    spans: [(u64, u64); TRANSMISSIONS],
+    last: usize,
+}
+
+impl Default for Transmissions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Transmissions {
+    pub const fn new() -> Self {
+        Self { spans: [(0, 0); TRANSMISSIONS], last: 0 }
+    }
+
+    /// Adds a key whose first frame lasts from `start_us` to `end_us`.
+    pub fn add(&mut self, start_us: u64, end_us: u64) {
+        self.last = (self.last + 1) % TRANSMISSIONS;
+        self.spans[self.last] = (start_us, end_us);
+    }
+
+    /// Moves the end of the last key to that of one more of its frames.
+    pub fn extend(&mut self, end_us: u64) {
+        self.spans[self.last].1 = end_us;
+    }
+
+    /// Whether `press` overlaps any of the keys.
+    pub fn overlap(&self, press: &Press) -> bool {
+        self.spans.iter().any(|&(from, until)| press.overlaps(from, until))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,6 +566,23 @@ mod tests {
         assert!(press.overlaps(end - 1, end + 5));
         assert!(!press.overlaps(0, 10_000));
         assert!(!press.overlaps(end, end + 5));
+    }
+
+    #[test]
+    fn a_transmission_is_remembered_after_others() {
+        let press = finished(&played(&signal("rc5:5:35"), 0, 10_000, 0));
+        let end = press.end_us();
+        let mut sent = Transmissions::new();
+        assert!(!sent.overlap(&press));
+        sent.add(9_000, 9_500);
+        assert!(!sent.overlap(&press));
+        sent.extend(end);
+        for n in 1..TRANSMISSIONS as u64 {
+            sent.add(end + n * 1_000, end + n * 1_000 + 500);
+        }
+        assert!(sent.overlap(&press));
+        sent.add(end + 100_000, end + 100_500);
+        assert!(!sent.overlap(&press));
     }
 
     #[test]
