@@ -91,7 +91,7 @@ Status: done, checked on the board by IP (`.local` waits for mDNS in phase 7).
 - [x] Tests: reference vectors for every protocol from known-good transmitters (the existing vectors for nec1, necx2, rc6, sony, panasonic and rca are ported as they are), total frame length for the period-based protocols, refusal of malformed codes and out-of-range fields.
   - From the lab-director vectors (suitd on the lab's Arduino blasters): `necx2:7.7:104` and `nec1:0.191:21` duration for duration, the TCL `rca`/`rca38` bits `0xF2D0D2`, the Panasonic bytes, the Sony fields and 45 ms frames, the RC6 107 ms frames and toggle.
   - Encoded by hand from the IRP: the full frames of `rc5:5:35`, `rc6:0:32` and `sony12:1:51`; the NECx1 ditto; JVC lead-in and 59.08 ms period.
-  - Still without a vector from a real transmitter: `nec2`, `necx1`, `rc5`, `sony20`, `jvc`. Phase 3 (a real receiver) and the phase 5 loopback check them.
+  - Still without a vector from a real transmitter: `nec2`, `necx1`, `rc5`, `sony20`, `jvc`. The phase 5 loopback shows that the board decodes what it encodes; only a real device can show that both are right.
 - [x] Raw keys: `Signal` from `{carrierHz, intro, repeat?, minRepeats?}`, validated (even length, every duration non-zero, no mark over 20 ms, carrier 20–100 kHz, at most 512 durations).
   - Also refused: a space inside a frame over 32 767 µs (the 15 bits of an RMT entry at 1 µs), and `minRepeats` without a repeat frame. Errors name the frame and the index of the bad duration.
 
@@ -111,6 +111,7 @@ Status: done, 62 tests in `core/` pass.
   - The precise check comes with phase 4: the board's own receivers measure what it sends (the TSOP at 1 µs, the TSMP98000 counting carrier cycles), so the bench loopback of phase 5 is the timing check.
   - Optional, about 10 €: a USB logic analyser (8 channels, 24 MHz, `fx2lafw` firmware, PulseView) on SIG (GPIO4) shows the carrier and every frame exactly, and is worth having for phase 6.
   - So far: the IR LED flashes on a phone camera, and a TV turns on and off with its NEC power key (38.4 kHz) from channel 0, by console and by HTTP. Codes published by the same maker for its models of another region did not work: device codes can differ by region, so a remote's codes are best learned from the remote itself (phase 4).
+  - Checked by the loopback of phase 5: carriers from 36 to 40 kHz (measured 0 to 3 % low, the receiver's error included), the lead-ins within 250 µs, the NEC period of 108 ms and the Sony one of 45 ms within 1 ms. Left: the duty cycle and the carriers of 56 and 58 kHz, which need a logic analyser or an oscilloscope.
 - [x] `POST /channels/{n}/send` with no queue yet (busy → `503`), and the console command `send <channel> <code> [holdMs]`.
   - The whole job is sent, keys `keyDelayMs` apart, by the HTTP worker or the console that holds the transmitter's lock; another request gets `503` (`reply_lane_full`) while it is held. `/cancel` answers `501` until the queue of phase 6.
   - Checked on the board: `200` with `durationMs` 67 for one NEC key and 1957 for `holdMs: 2000` (intro and 18 dittos); `503` for a request during a held key; `400` for an unknown protocol or field, `404` for channel 16; an rc5 key and a raw key 300 ms apart.
@@ -166,7 +167,11 @@ This is what makes the board useful for completing key maps, so it comes before 
   - At most 3 subscribers, since each holds an HTTP worker; one more gets `503`. A client that closes gives its place back at once; one that vanishes is found by the keep-alive comment, sent every 15 s of silence, within 25 s.
   - Checked on the board with the channel 0 LED at the receivers: 3 subscribers get the same events in the same order, 20 keys in 6 s all arrive, captures over 1 KiB arrive whole, 60 clients that come and go leave every place free, and a client cut off the network without closing is dropped after 23 s.
   - Found on the way: `sony20` and `rca38` keys held for 600 ms do not decode, while at 300 ms they do. Their gaps between frames are shorter than the 15 ms idle threshold, so the whole press is one burst; it overflows the 256 RMT entries, is dropped, and only its tail is seen. See the open questions.
-- [ ] Bench loopback check: a console command and a host script that send each protocol on one channel, with its LED pointed at the receivers, and compare the decoded capture with what was sent.
+- [x] Bench loopback check: a console command and a host script that send each protocol on one channel, with its LED pointed at the receivers, and compare the decoded capture with what was sent.
+  - Done. The comparison of the console's `loopback <channel>` is in `core::loopback`: code, exact number of repeats, carrier within 4 %. `tools/loopback.py` goes over `/send` and `/events`, and adds the limits of each field, random codes, short presses, the lead-in, the frame period, the toggle and a raw replay. Its client, `tools/irdra.py`, is the one `tools/learn.py` will use.
+  - On the board, on channel 0: 12 protocols of 12 from the console; 540 checks of 540 from the host (7 codes per protocol, 3 seeds). Sent on another channel, every check fails, as it must.
+  - Frames start late by 50 to 200 µs typically, 400 at most (0.4 % of a NEC period), part of it being the receiver's own timestamps: each frame is started, and each burst timed, by a task once it wakes up. Harmless to receivers; the lateness adds up over the repeats of a held key, since each period counts from the actual start of the frame before.
+  - `rca` is not covered (58 kHz, see the open questions).
 - [ ] Host tool `tools/learn.py` (Python, standard library only):
   - takes a list of key names, asks to press each in turn, listens on `/events`;
   - asks for every key twice and accepts it only if both presses decode to the same code (or, for raw ones, match within tolerance);

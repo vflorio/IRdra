@@ -53,9 +53,13 @@ pub enum Command {
     Send { lane: Channel, code: Code, hold_ms: u32 },
     /// `learn`: show the next key press the receivers see, in full.
     Learn,
+    /// `loopback <channel>`: send every protocol on a channel whose LED is at the receivers, and
+    /// compare what comes back.
+    Loopback(Channel),
 }
 
 pub const SEND_USAGE: &str = "send <channel> <code> [holdMs]";
+pub const LOOPBACK_USAGE: &str = "loopback <channel>";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandError {
@@ -63,6 +67,8 @@ pub enum CommandError {
     Channel(InvalidChannel),
     /// `send` with too few or too many words.
     SendUsage,
+    /// `loopback` without its channel, or with more words.
+    LoopbackUsage,
     Code(CodeError),
     /// `holdMs` is not a number, or over [`HOLD_MAX_MS`].
     Hold,
@@ -72,10 +78,15 @@ impl fmt::Display for CommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAChannelNumber => {
-                write!(f, "expected a channel number 0-{}, {SEND_USAGE}, or learn", Channel::COUNT - 1)
+                write!(
+                    f,
+                    "expected a channel number 0-{}, {SEND_USAGE}, learn, or {LOOPBACK_USAGE}",
+                    Channel::COUNT - 1
+                )
             }
             Self::Channel(e) => e.fmt(f),
             Self::SendUsage => write!(f, "usage: {SEND_USAGE}"),
+            Self::LoopbackUsage => write!(f, "usage: {LOOPBACK_USAGE}"),
             Self::Code(e) => write!(f, "code: {e}"),
             Self::Hold => write!(f, "holdMs must be a number of milliseconds up to {HOLD_MAX_MS}"),
         }
@@ -91,6 +102,8 @@ pub fn parse_command(line: &str) -> Result<Command, CommandError> {
             Ok(Command::Send { lane: channel(lane)?, code: code.parse().map_err(CommandError::Code)?, hold_ms })
         }
         (Some("send"), ..) => Err(CommandError::SendUsage),
+        (Some("loopback"), Some(lane), None, ..) => channel(lane).map(Command::Loopback),
+        (Some("loopback"), ..) => Err(CommandError::LoopbackUsage),
         (Some("learn"), None, ..) => Ok(Command::Learn),
         (Some(word), None, ..) => channel(word).map(Command::Select),
         _ => Err(CommandError::NotAChannelNumber),
@@ -156,6 +169,14 @@ mod tests {
     fn learn_command() {
         assert_eq!(parse_command(" learn "), Ok(Command::Learn));
         assert_eq!(parse_command("learn 3"), Err(CommandError::NotAChannelNumber));
+    }
+
+    #[test]
+    fn loopback_command() {
+        assert_eq!(parse_command("loopback 0"), Ok(Command::Loopback(Channel::FIRST)));
+        assert_eq!(parse_command("loopback"), Err(CommandError::LoopbackUsage));
+        assert_eq!(parse_command("loopback 0 1"), Err(CommandError::LoopbackUsage));
+        assert_eq!(parse_command("loopback 16"), Err(CommandError::Channel(InvalidChannel(16))));
     }
 
     #[test]

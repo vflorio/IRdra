@@ -7,6 +7,7 @@
 use crate::api::{CAPTURE_JSON_MAX, capture_json};
 use crate::capture::Report;
 use crate::http::HttpError;
+use crate::loopback::Seen;
 
 /// Presses held. Two presses are at least 250 ms apart, so a reader can fall behind by more than
 /// that before it loses one.
@@ -21,12 +22,13 @@ pub struct History {
 struct Slot {
     /// The press rendered here; 0 if none.
     seq: u32,
+    seen: Option<Seen>,
     len: usize,
     json: [u8; CAPTURE_JSON_MAX],
 }
 
 impl Slot {
-    const EMPTY: Self = Self { seq: 0, len: 0, json: [0; CAPTURE_JSON_MAX] };
+    const EMPTY: Self = Self { seq: 0, seen: None, len: 0, json: [0; CAPTURE_JSON_MAX] };
 }
 
 impl History {
@@ -40,6 +42,7 @@ impl History {
         let slot = &mut self.slots[seq as usize % HELD];
         slot.seq = 0; // whatever happens, the old press is overwritten
         slot.len = capture_json(report, &mut slot.json)?;
+        slot.seen = Some(Seen::from(report));
         slot.seq = seq;
         self.last = seq;
         Ok(seq)
@@ -57,7 +60,16 @@ impl History {
 
     /// The JSON of press `seq`, if it is still held.
     pub fn json(&self, seq: u32) -> Option<&[u8]> {
-        self.slots.iter().find(|slot| seq != 0 && slot.seq == seq).map(|slot| &slot.json[..slot.len])
+        self.slot(seq).map(|slot| &slot.json[..slot.len])
+    }
+
+    /// What the loopback check needs of press `seq`, if it is still held.
+    pub fn seen(&self, seq: u32) -> Option<Seen> {
+        self.slot(seq)?.seen
+    }
+
+    fn slot(&self, seq: u32) -> Option<&Slot> {
+        self.slots.iter().find(|slot| seq != 0 && slot.seq == seq)
     }
 }
 
@@ -100,6 +112,8 @@ mod tests {
         assert_eq!(press(&mut history, "nec1:4:2"), 2);
         assert_eq!((history.next_after(0), history.next_after(1), history.next_after(2)), (Some(1), Some(2), None));
         assert_eq!((code(&history, 1), code(&history, 2)), (Some("nec1:4:1"), Some("nec1:4:2")));
+        assert_eq!(history.seen(1).and_then(|seen| seen.code), "nec1:4:1".parse().ok());
+        assert_eq!(history.seen(3), None);
     }
 
     #[test]

@@ -17,6 +17,7 @@ pub mod encode;
 pub mod history;
 pub mod http;
 pub mod key;
+pub mod loopback;
 pub mod net;
 pub mod sched;
 pub mod send;

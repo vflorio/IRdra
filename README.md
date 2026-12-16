@@ -55,6 +55,7 @@ core/       irdra-core: no_std, no hardware, tested on the host with `cargo test
   capture     frame splitting, repeat detection, carrier estimate
   sched       scheduling policy: lanes, arbitration, toggle state (pure, time passed in)
   history     the last key presses as JSON, for the readers of /learn and /events
+  loopback    the bench loopback check: what to send, and how what comes back may differ
   key         queued keys, and the pool holding the frames of raw keys
   send        the send request, parsed straight into keys and pool frames
   api         routes, JSON request and response types (serde-json-core), `serve`: request bytes → reply
@@ -65,6 +66,9 @@ firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol know
   phy         LAN8710A power sequencing and paced link polling
   net         Ethernet bring-up, DHCP, HTTP server
   console     serial bench console
+tools/      host scripts, Python standard library only
+  irdra       client of the HTTP API, for the other tools
+  loopback    the loopback check from a host, with more codes and the timings
 ```
 
 Everything that can be tested without a chip lives in `core/`; `firmware/` only moves bytes between the peripherals and `core/`.
@@ -242,7 +246,7 @@ Initial sizes, to be tuned once memory use is measured:
 ### Testing
 
 - `core/` runs on the host: reference vectors for every encoder, encode → decode round trips for every protocol and field value, decoding with random timing jitter, and the scheduling policy driven by a simulated clock.
-- On the bench, with one channel's LED pointed at the receivers, a loopback check sends each protocol and compares the decoded capture with what was sent.
+- On the bench, with one channel's LED pointed at the receivers, a loopback check sends each protocol and compares the decoded capture with what was sent: see [Loopback check](#loopback-check).
 
 ## Firmware
 
@@ -263,7 +267,7 @@ curl -N http://<board address>/events   # one event per key press, Ctrl+C to qui
 ```
 
 The address and hostname are logged on the console when DHCP completes.
-On the serial console, a number from 0 to 15 selects that channel on the mux (S0–S3, with SIG low), `send <channel> <code> [holdMs]` transmits one key, and `learn` prints the next key press in full.
+On the serial console, a number from 0 to 15 selects that channel on the mux (S0–S3, with SIG low), `send <channel> <code> [holdMs]` transmits one key, `learn` prints the next key press in full, and `loopback <channel>` runs the [loopback check](#loopback-check).
 Every key press the receivers see is also logged on the console in one line, with its decoded code and carrier.
 
 ### Setup
@@ -306,3 +310,21 @@ The script sources `~/export-esp.sh` on its own.
 ```
 
 Without `-p`, `console.sh` uses the only `/dev/ttyUSB*` or `/dev/ttyACM*` it finds, and `flash.sh` lets espflash pick the board it recognizes.
+
+### Loopback check
+
+Point a channel's LED at the board's receivers, about 15 cm away, and the board checks its own transmitter.
+
+From the console, `loopback 0` holds one key of every protocol for 300 ms on channel 0, and compares the code, the number of repeats and the carrier of what comes back. It takes about 10 s.
+
+From a host, more thoroughly:
+
+```sh
+tools/loopback.py <board address>               # on channel 0, about a minute
+tools/loopback.py <board address> -c 5 -n 20    # on channel 5, 20 random codes per protocol
+tools/loopback.py <board address> -p nec1 -s 7  # one protocol, random codes from seed 7
+```
+
+It sends each protocol's lowest, highest and random codes, as a short press and held, and also checks the lead-in, the frame period and the toggle bit, then replays a capture as a raw key. It exits with an error if any check fails.
+
+`rca` is not checked: the TSOP38238 does not follow its 58 kHz carrier. The encoders and decoders being checked against each other are both the board's: that a real device accepts the codes is for a real device to say.

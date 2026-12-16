@@ -53,10 +53,11 @@ use irdra::rx::{self, Receiver};
 use irdra::tx::{RawPoolLock, Transmitter, TxError, TxLock, TxMemory};
 use irdra_core::api::{self, Served};
 use irdra_core::capture::Grouper;
-use irdra_core::console::{Command, CommandError, Edit, Line, LineEditor, SEND_USAGE, parse_command};
+use irdra_core::console::{Command, CommandError, Edit, LOOPBACK_USAGE, Line, LineEditor, SEND_USAGE, parse_command};
 use irdra_core::history::History;
 use irdra_core::http::HttpError;
 use irdra_core::key::RawPool;
+use irdra_core::loopback::{self, Mismatch, Seen};
 use irdra_core::net::{Identity, Ipv4Config};
 use irdra_core::sched::Outcome;
 use irdra_core::status::BoardStatus;
@@ -148,6 +149,9 @@ static GROUPER: ConstStaticCell<Grouper> = ConstStaticCell::new(Grouper::new());
 
 /// How long the console's `learn` waits for a key press.
 const CONSOLE_LEARN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the loopback check waits for a key to come back once it has been sent: the silence
+/// that ends a press, and some margin.
+const LOOPBACK_TIMEOUT: Duration = Duration::from_millis(600);
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
@@ -516,7 +520,16 @@ async fn hang_up(socket: &mut TcpSocket<'_>) {
 }
 
 #[embassy_executor::task]
-async fn console(mut uart: Uart<'static, Async>, tx: &'static TxLock) -> ! {
+async fn console(uart: Uart<'static, Async>, tx: &'static TxLock) -> ! {
+    converse(uart, tx).await
+}
+
+/// Reads lines from the terminal and runs them, forever.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "as for `connection`: the future of the whole console task is about 590 bytes"
+)]
+async fn converse(mut uart: Uart<'static, Async>, tx: &TxLock) -> ! {
     greet(tx.lock().await.selected());
     let mut editor = LineEditor::default();
     let mut bytes = [0u8; 16];
@@ -539,7 +552,10 @@ async fn console(mut uart: Uart<'static, Async>, tx: &'static TxLock) -> ! {
 
 // As for the HTTP workers, the printing is kept out of the async functions.
 fn greet(selected: Channel) {
-    println!("Type a channel 0-{} to select it, {SEND_USAGE}, or learn, and press Enter.", Channel::COUNT - 1);
+    println!(
+        "Type a channel 0-{} to select it, {SEND_USAGE}, learn, or {LOOPBACK_USAGE}, and press Enter.",
+        Channel::COUNT - 1
+    );
     info!("selected {selected}");
 }
 
@@ -559,6 +575,10 @@ fn echo(edit: Edit) -> Option<Line> {
 }
 
 /// Runs a console command; a send waits for the transmitter, if an HTTP request holds it.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "as for `connection`: the future of the whole console task is about 590 bytes"
+)]
 async fn run(line: &str, tx: &TxLock) {
     match parse_command(line) {
         Ok(Command::Select(ch)) => {
@@ -579,8 +599,46 @@ async fn run(line: &str, tx: &TxLock) {
                 None => log_no_capture(),
             }
         }
+        Ok(Command::Loopback(lane)) => loop_back(tx, lane).await,
         Err(e) => log_command_error(line, e),
     }
+}
+
+/// Sends every protocol on `lane`, whose LED must be at the receivers, and compares what the
+/// learner sees with what was sent. Holds the transmitter throughout.
+async fn loop_back(tx: &TxLock, lane: Channel) {
+    let mut tx = tx.lock().await;
+    let mut failed = 0;
+    for code in loopback::codes() {
+        let after = learn::latest().await;
+        tx.accept_key(code, loopback::HOLD_MS);
+        if let Err(e) = tx.run_job(lane, &RAW_POOL).await {
+            log_console_send(lane, code, loopback::HOLD_MS, Err(e));
+            failed += 1;
+            continue;
+        }
+        let seq = learn::wait_after(after, Instant::now() + LOOPBACK_TIMEOUT).await;
+        let seen = match seq {
+            Some(seq) => LEARNED.lock().await.seen(seq),
+            None => None,
+        };
+        let checked = loopback::check(code, loopback::HOLD_MS, seen);
+        failed += usize::from(checked.is_err());
+        print_checked(code, checked);
+    }
+    print_loopback(lane, failed);
+}
+
+fn print_checked(code: Code, checked: Result<Seen, Mismatch>) {
+    match checked {
+        Ok(seen) => println!("ok    {code}: {} Hz, {} repeats", seen.carrier_hz.unwrap_or(0), seen.repeats),
+        Err(e) => println!("FAIL  {code}: {e}"),
+    }
+}
+
+fn print_loopback(lane: Channel, failed: usize) {
+    let sent = loopback::codes().count();
+    println!("loopback on {lane}: {} of {sent} passed", sent - failed);
 }
 
 fn log_learning() {
