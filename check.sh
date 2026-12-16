@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Everything that must pass before a commit: format, lints and tests of core/, build and lints of firmware/.
+# Everything that must pass before a commit: format, lints and tests of core/, tests of tools/, build and
+# lints of firmware/.
 #
 # Usage: ./check.sh
 set -euo pipefail
@@ -20,6 +21,9 @@ step "core: clippy"
 (cd core && cargo clippy --all-targets -- -D warnings)
 step "core: test"
 (cd core && cargo test)
+
+step "tools: test"
+(cd tools && python3 -B -m unittest)
 
 step "firmware: build"
 (cd firmware && cargo build --release)

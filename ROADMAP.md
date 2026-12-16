@@ -172,14 +172,17 @@ This is what makes the board useful for completing key maps, so it comes before 
   - On the board, on channel 0: 12 protocols of 12 from the console; 540 checks of 540 from the host (7 codes per protocol, 3 seeds). Sent on another channel, every check fails, as it must.
   - Frames start late by 50 to 200 µs typically, 400 at most (0.4 % of a NEC period), part of it being the receiver's own timestamps: each frame is started, and each burst timed, by a task once it wakes up. Harmless to receivers; the lateness adds up over the repeats of a held key, since each period counts from the actual start of the frame before.
   - `rca` is not covered (58 kHz, see the open questions).
-- [ ] Host tool `tools/learn.py` (Python, standard library only):
+- [x] Host tool `tools/learn.py` (Python, standard library only):
   - takes a list of key names, asks to press each in turn, listens on `/events`;
   - asks for every key twice and accepts it only if both presses decode to the same code (or, for raw ones, match within tolerance);
   - warns when a key decodes to the same code as an earlier one, or uses a protocol or device different from the rest of the remote;
   - writes a JSON map `{ "name", "protocol", "codes": { "KEY": "code" or { "raw": … } } }` and can resume an interrupted session;
   - optionally replays each learned key on a channel and asks whether the device reacted.
+  - Done. Two presses in a row must agree. A press too short to repeat agrees with a longer one, which then names the variant (`nec1` or `nec2`, `necx1` or `necx2`). A key equal to another is kept only if confirmed; one from another device is only warned about. What it decides is tested by `tools/test_learn.py`, run by `check.sh`.
+  - Tried on the board with the channel 0 LED in place of the remote: decoded and raw keys, presses that disagree, duplicates, skipping, going back, resuming, replaying, and a board that resets in the middle of a session (noticed after 35 s of silence; what was learned is kept).
 
 Exit check: a full remote is learned with `tools/learn.py`, and every key of the resulting map, replayed through `/send`, works on the device.
+Status: done. A remote was learned with `tools/learn.py` and its map replayed on the device.
 
 ## Phase 6 — Parallel channels
 

@@ -69,6 +69,7 @@ firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol know
 tools/      host scripts, Python standard library only
   irdra       client of the HTTP API, for the other tools
   loopback    the loopback check from a host, with more codes and the timings
+  learn       learns a remote, key by key, into a JSON map
 ```
 
 Everything that can be tested without a chip lives in `core/`; `firmware/` only moves bytes between the peripherals and `core/`.
@@ -164,7 +165,7 @@ A key press is the sequence of frames up to 250 ms of silence. The learner then:
 A capture that overlapped a transmission of the board itself is flagged `duringTx`, because the receiver may have seen the board's own LEDs.
 Codes the board cannot decode still come back raw, so a host can run a full decoder on them.
 
-Building a complete key map is then a host-side loop: subscribe to `/events`, press each key of the remote in turn, record what comes back.
+Building a complete key map is then a host-side loop: subscribe to `/events`, press each key of the remote in turn, record what comes back. [`tools/learn.py`](#learn-a-remote) does it.
 
 ### HTTP API
 
@@ -297,7 +298,7 @@ The script sources `~/export-esp.sh` on its own.
 ### Check
 
 ```sh
-./check.sh   # from the repository root: fmt, clippy and tests of core/, build and clippy of firmware/
+./check.sh   # from the repository root: fmt, clippy and tests of core/, tests of tools/, build and clippy of firmware/
 ```
 
 ### Console
@@ -310,6 +311,33 @@ The script sources `~/export-esp.sh` on its own.
 ```
 
 Without `-p`, `console.sh` uses the only `/dev/ttyUSB*` or `/dev/ttyACM*` it finds, and `flash.sh` lets espflash pick the board it recognizes.
+
+### Learn a remote
+
+```sh
+tools/learn.py <board address> tv.json                       # the usual keys of a television
+tools/learn.py <board address> tv.json POWER INPUT OK        # these keys
+tools/learn.py <board address> tv.json --redo OK             # OK again, though already learned
+tools/learn.py <board address> tv.json --replay 0            # then send every key on channel 0
+```
+
+Point the remote at the board's receivers and press each key as it is asked for, briefly, twice: a key is learned when two presses in a row agree.
+Type Enter to skip a key, `b` to go back, `q` to quit. The map is saved after every key, and the same command resumes where it stopped.
+The script asks before keeping a key equal to another one, and warns when a key uses another protocol or device than the rest of the remote.
+
+```json
+{
+  "name": "tv",
+  "protocol": "nec1",
+  "codes": {
+    "POWER": "nec1:4:8",
+    "INPUT": {"raw": {"carrierHz": 37950, "intro": ["…"], "minRepeats": 0}}
+  }
+}
+```
+
+A key the board cannot decode is kept as the raw key `/send` takes.
+With `--replay`, put the channel's LED in front of the device: the script sends the keys one by one, asks whether the device reacted, and lists those to learn again.
 
 ### Loopback check
 
