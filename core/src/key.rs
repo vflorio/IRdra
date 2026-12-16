@@ -6,7 +6,7 @@
 //! refused ([`Key::release`]).
 
 use crate::code::Code;
-use crate::encode::{Toggle, encode};
+use crate::encode::{Toggle, encode_into};
 use crate::signal::{Frame, FrameError, Part, RawError, RawFiller, Signal};
 
 /// Raw frames held at once, all lanes together.
@@ -112,17 +112,23 @@ pub struct Key {
 }
 
 impl Key {
-    /// The signal to transmit, with the lane's toggle for protocols that have one.
-    pub fn signal(&self, toggle: Toggle, pool: &RawPool) -> Result<Signal, FrameError> {
+    /// Builds the signal to transmit in `signal`, with the lane's toggle for protocols that have one.
+    pub fn load(&self, toggle: Toggle, pool: &RawPool, signal: &mut Signal) -> Result<(), FrameError> {
         match &self.source {
-            Source::Code(code) => encode(code, toggle),
-            Source::Raw(raw) => Ok(Signal::raw(
-                raw.carrier_hz,
-                pool.frame(&raw.intro).clone(),
-                raw.repeat.as_ref().map(|slot| pool.frame(slot).clone()),
-                raw.min_repeats,
-            )),
+            Source::Code(code) => encode_into(code, toggle, signal),
+            Source::Raw(raw) => {
+                let repeat = raw.repeat.as_ref().map(|slot| pool.frame(slot));
+                signal.set_raw(raw.carrier_hz, pool.frame(&raw.intro), repeat, raw.min_repeats);
+                Ok(())
+            }
         }
+    }
+
+    /// As [`Self::load`], into a new signal.
+    #[cfg(test)]
+    pub(crate) fn signal(&self, toggle: Toggle, pool: &RawPool) -> Result<Signal, FrameError> {
+        let mut signal = Signal::EMPTY;
+        self.load(toggle, pool, &mut signal).map(|()| signal)
     }
 
     /// Gives the key's frames back to the pool.
@@ -137,6 +143,7 @@ impl Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode;
 
     fn filled(pool: &mut RawPool, durations: &[u32]) -> Result<Slot, Filled<()>> {
         pool.fill(Part::Intro, |f| {

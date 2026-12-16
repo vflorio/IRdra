@@ -7,7 +7,7 @@
 //! whole while the key is held: it is both the intro and the repeat of the signal.
 
 use crate::code::{Code, Protocol};
-use crate::signal::{BitSpec, Frame, FrameBuilder, FrameError, Order, Signal};
+use crate::signal::{BitSpec, Encoded, EncodedFrame, FrameBuilder, FrameError, Order, Signal};
 
 /// The toggle bit of RC5 and RC6: the caller flips it at every new key, and keeps it across the
 /// repeats of a held key, so that the receiver can tell a held key from two presses.
@@ -39,6 +39,21 @@ impl Toggle {
 /// A [`Code`] is always within its protocol's ranges, so an error here is an encoder bug, not a
 /// bad request: it is returned rather than panicking, so the board keeps running.
 pub fn encode(code: &Code, toggle: Toggle) -> Result<Signal, FrameError> {
+    let mut signal = Signal::EMPTY;
+    encode_into(code, toggle, &mut signal)?;
+    Ok(signal)
+}
+
+/// As [`encode`], into an existing signal, which is not small: the one left there if it fails is
+/// the one before.
+// Not inlined, so that the frames being built leave the stack with it.
+#[inline(never)]
+pub fn encode_into(code: &Code, toggle: Toggle, signal: &mut Signal) -> Result<(), FrameError> {
+    encoded(code, toggle)?.copy_into(signal);
+    Ok(())
+}
+
+fn encoded(code: &Code, toggle: Toggle) -> Result<Encoded, FrameError> {
     let (d, f) = (u32::from(code.device()), u32::from(code.function()));
     let s = u32::from(code.subdevice().unwrap_or(0));
     match code.protocol() {
@@ -62,8 +77,8 @@ pub fn encode(code: &Code, toggle: Toggle) -> Result<Signal, FrameError> {
 const PULSE_DISTANCE: BitSpec = BitSpec { zero: [1, -1], one: [1, -3] };
 
 /// A frame repeated whole while the key is held.
-fn full_frame(carrier_hz: u32, frame: Frame, min_repeats: u8) -> Signal {
-    Signal::encoded(carrier_hz, frame.clone(), frame, min_repeats)
+fn full_frame(carrier_hz: u32, intro: EncodedFrame, min_repeats: u8) -> Encoded {
+    Encoded { carrier_hz, intro, repeat: None, min_repeats }
 }
 
 /// What a NEC frame is followed by while the key is held.
@@ -85,7 +100,7 @@ enum Ditto {
 /// necx1  {38.4k,564}<1,-1|1,-3>(8,-8,D:8,S:8,F:8,~F:8,1,^108m,(8,-8,D:1,1,^108m)*) [S=D]
 /// necx2  {38.4k,564}<1,-1|1,-3>(8,-8,D:8,S:8,F:8,~F:8,1,^108m)*                    [S=D]
 /// ```
-fn nec(lead_in: i8, d: u32, s: u32, f: u32, ditto: Ditto) -> Result<Signal, FrameError> {
+fn nec(lead_in: i8, d: u32, s: u32, f: u32, ditto: Ditto) -> Result<Encoded, FrameError> {
     const CARRIER_HZ: u32 = 38_400;
     const UNIT_US: u32 = 564;
     const PERIOD_US: u32 = 108_000;
@@ -106,7 +121,7 @@ fn nec(lead_in: i8, d: u32, s: u32, f: u32, ditto: Ditto) -> Result<Signal, Fram
             .finish_period(PERIOD_US)?,
         Ditto::None => return Ok(full_frame(CARRIER_HZ, frame, 0)),
     };
-    Ok(Signal::encoded(CARRIER_HZ, frame, repeat, 0))
+    Ok(Encoded { carrier_hz: CARRIER_HZ, intro: frame, repeat: Some(repeat), min_repeats: 0 })
 }
 
 /// Philips RC5, biphase, the start bit's leading space left out:
@@ -114,7 +129,7 @@ fn nec(lead_in: i8, d: u32, s: u32, f: u32, ditto: Ditto) -> Result<Signal, Fram
 /// ```text
 /// rc5  {36k,msb,889}<1,-1|-1,1>((1,~F:1:6,T:1,D:5,F:6,^114m)*,T=1-T)  [D:0..31,F:0..127]
 /// ```
-fn rc5(d: u32, f: u32, toggle: Toggle) -> Result<Signal, FrameError> {
+fn rc5(d: u32, f: u32, toggle: Toggle) -> Result<Encoded, FrameError> {
     const BIPHASE: BitSpec = BitSpec { zero: [1, -1], one: [-1, 1] };
     let frame = FrameBuilder::new(889)
         .units(&[1])
@@ -131,7 +146,7 @@ fn rc5(d: u32, f: u32, toggle: Toggle) -> Result<Signal, FrameError> {
 /// ```text
 /// rc6  {36k,444,msb}<-1,1|1,-1>((6,-2,1:1,0:3,<-2,2|2,-2>(T:1),D:8,F:8,^107m)*,T=1-T)
 /// ```
-fn rc6(d: u32, f: u32, toggle: Toggle) -> Result<Signal, FrameError> {
+fn rc6(d: u32, f: u32, toggle: Toggle) -> Result<Encoded, FrameError> {
     const BIPHASE: BitSpec = BitSpec { zero: [-1, 1], one: [1, -1] };
     const TRAILER: BitSpec = BitSpec { zero: [-2, 2], one: [2, -2] };
     let frame = FrameBuilder::new(444)
@@ -152,7 +167,7 @@ fn rc6(d: u32, f: u32, toggle: Toggle) -> Result<Signal, FrameError> {
 /// sony15  {40k,600}<1,-1|2,-1>(4,-1,F:7,D:8,^45m)*      [D:0..255,F:0..127]
 /// sony20  {40k,600}<1,-1|2,-1>(4,-1,F:7,D:5,S:8,^45m)*  [D:0..31,S:0..255,F:0..127]
 /// ```
-fn sony(fields: &[(u32, u8)]) -> Result<Signal, FrameError> {
+fn sony(fields: &[(u32, u8)]) -> Result<Encoded, FrameError> {
     const PULSE_WIDTH: BitSpec = BitSpec { zero: [1, -1], one: [2, -1] };
     let mut frame = FrameBuilder::new(600);
     frame.units(&[4, -1]);
@@ -167,7 +182,7 @@ fn sony(fields: &[(u32, u8)]) -> Result<Signal, FrameError> {
 /// ```text
 /// panasonic  {37k,432}<1,-1|1,-3>(8,-4,2:8,32:8,D:8,S:8,F:8,(D^S^F):8,1,-173)*
 /// ```
-fn panasonic(d: u32, s: u32, f: u32) -> Result<Signal, FrameError> {
+fn panasonic(d: u32, s: u32, f: u32) -> Result<Encoded, FrameError> {
     let mut frame = FrameBuilder::new(432);
     frame.units(&[8, -4]);
     for byte in [2, 32, d, s, f, d ^ s ^ f] {
@@ -181,7 +196,7 @@ fn panasonic(d: u32, s: u32, f: u32) -> Result<Signal, FrameError> {
 /// ```text
 /// jvc  {38k,525}<1,-1|1,-3>(16,-8,(D:8,F:8,1,^59.08m)+)
 /// ```
-fn jvc(d: u32, f: u32) -> Result<Signal, FrameError> {
+fn jvc(d: u32, f: u32) -> Result<Encoded, FrameError> {
     const UNIT_US: u32 = 525;
     const PERIOD_US: u32 = 59_080;
     let data = |frame: &mut FrameBuilder| {
@@ -191,7 +206,8 @@ fn jvc(d: u32, f: u32) -> Result<Signal, FrameError> {
     data(intro.units(&[16, -8]));
     let mut repeat = FrameBuilder::new(UNIT_US);
     data(&mut repeat);
-    Ok(Signal::encoded(38_000, intro.finish_period(PERIOD_US)?, repeat.finish_period(PERIOD_US)?, 0))
+    let (intro, repeat) = (intro.finish_period(PERIOD_US)?, repeat.finish_period(PERIOD_US)?);
+    Ok(Encoded { carrier_hz: 38_000, intro, repeat: Some(repeat), min_repeats: 0 })
 }
 
 /// RCA at 58 kHz, and `rca38`, the same frame at 38.7 kHz (TCL televisions):
@@ -200,7 +216,7 @@ fn jvc(d: u32, f: u32) -> Result<Signal, FrameError> {
 /// rca    {58k,460,msb}<1,-2|1,-4>(8,-8,D:4,F:8,~D:4,~F:8,1,-16)*    [D:0..15,F:0..255]
 /// rca38  {38.7k,460,msb}<1,-2|1,-4>(8,-8,D:4,F:8,~D:4,~F:8,1,-16)*  [D:0..15,F:0..255]
 /// ```
-fn rca(carrier_hz: u32, d: u32, f: u32) -> Result<Signal, FrameError> {
+fn rca(carrier_hz: u32, d: u32, f: u32) -> Result<Encoded, FrameError> {
     const SPEC: BitSpec = BitSpec { zero: [1, -2], one: [1, -4] };
     let frame = FrameBuilder::new(460)
         .units(&[8, -8])
@@ -216,7 +232,7 @@ fn rca(carrier_hz: u32, d: u32, f: u32) -> Result<Signal, FrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signal::{MARK_MAX_US, SPACE_MAX_US};
+    use crate::signal::{Frame, MARK_MAX_US, SPACE_MAX_US};
 
     fn signal(text: &str, toggle: bool) -> Signal {
         let code: Code = text.parse().unwrap_or_else(|e| panic!("{text}: {e}"));

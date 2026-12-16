@@ -6,11 +6,16 @@
 #![no_std]
 
 pub mod arbiter;
+pub mod counters;
 pub mod learn;
+pub mod mdns;
 pub mod mux;
 pub mod net;
 pub mod phy;
+pub mod reset;
 pub mod rx;
+pub mod settings;
 pub mod tx;
+pub mod watchdog;
 
 pub use mux::Mux;

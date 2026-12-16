@@ -62,7 +62,7 @@ The biggest risk: everything else depends on the network, and the esp-hal Ethern
   - How: `picoserve` is the alternative if it fits the pool-of-sockets model and builds on Xtensa; decide after a short try, and prefer the hand-written parser if it adds more than it saves.
   - Decided: hand-written. `core::http` parses and renders, `core::api` routes and builds the JSON; `api::serve(bytes, snapshot) -> NeedMore | Reply | Abort` is the whole request handling as one pure function, tested on the host. The firmware's 20 workers only read, call it, write and close.
   - Requests that cannot fit (1 KiB, head and body) are refused with 431 or 413 as soon as that is known; chunked bodies get 501; idle connections are dropped after 10 s.
-  - Found on the board: with 20 clients reconnecting back to back (40 rounds of 20), about 1 connection in 1000 is refused with a RST. A worker listens again only after its previous client has closed, so a SYN can find every worker still hanging up. Harmless at the documented limit; see phase 7.
+  - Found on the board: with 20 clients reconnecting back to back (40 rounds of 20), about 1 connection in 1000 is refused with a RST. A worker listens again only after its previous client has closed, so a SYN can find every worker still hanging up. Harmless at the documented limit; solved in phase 7.
 - [x] Watch the link: log link down and up, keep the stack running across a cable unplug.
   - Each PHY reading goes through `core::net::link_change`, so every transition is logged once; `/status` reports the last reading.
   - On the board, the network is back about 2 s after the link: embassy-net drops the address on link down and DHCP gets it again.
@@ -70,7 +70,7 @@ The biggest risk: everything else depends on the network, and the esp-hal Ethern
 Static RAM with 20 workers: about 119 KiB of the 192 KiB of DRAM (80 KiB of worker buffers, 18 KiB of Ethernet DMA), leaving about 73 KiB of stack.
 
 Exit check: `curl http://irdra-XXXXXX.local/status` (or by IP) answers; unplugging and replugging the cable, it answers again within a few seconds; 20 parallel `curl` requests are all served.
-Status: done, checked on the board by IP (`.local` waits for mDNS in phase 7).
+Status: done, checked on the board by IP (`.local` came with mDNS in phase 7).
 
 ## Phase 2 — Codes and signals in `core/`
 
@@ -215,13 +215,35 @@ Status: built. Alone, one NEC key takes 67 ms, 2 s of hold 1956 ms, and three ke
 
 ## Phase 7 — Hardening
 
-- [ ] Hardware watchdog (RWDT) fed by the arbiter loop; a panic or a stuck task reboots the board.
-- [ ] HTTP timeouts: a connection that sends nothing for 5 s is closed; a request body larger than the buffer gets `413`.
-- [ ] No refused connections when clients reconnect at once: keep a worker's next socket listening while it hangs up the previous one, or answer from a spare socket with `503`.
-- [ ] Counters in `/status`: frames sent per channel, captures, decode failures, refused requests, link drops, last reset reason.
-- [ ] Network configuration stored in flash (`esp-storage`): static address or DHCP, hostname; set from the console.
-- [ ] mDNS announcement of `irdra-XXXXXX.local` and an `_irdra._tcp` service, so hosts find boards without a DHCP reservation.
-- [ ] Version from `git describe` embedded at build time and reported by `/status` and the console banner.
+- [x] Hardware watchdog (RWDT) fed by the arbiter loop; a panic or a stuck task reboots the board.
+  - Done (`core/src/watch.rs`, `firmware/src/watchdog.rs`, `firmware/src/reset.rs`), in two layers. The arbiter, the main executor and the network stack check in, each saying how long it may take until it does again (the arbiter, for every frame); a task beside the arbiter restarts the board if one is late, and otherwise feeds the RWDT, which resets the chip after 5 s.
+  - The cause of a restart is kept in RTC memory, so the next boot tells a panic from a stuck task and from the `reboot` command.
+  - Checked on the board with a build that fails on command: a panic, an endless loop in a task, interrupts left off and an arbiter that waits forever each end in a restart, within 7 s, with the right cause in `/status`. A key held for 10 s and a raw key with a gap of 9 s do not.
+- [x] HTTP timeouts: a connection that sends nothing for 5 s is closed; a request body larger than the buffer gets `413`.
+  - The `413` was there since phase 1. A client that does not acknowledge a reply still has 10 s.
+- [x] No refused connections when clients reconnect at once: keep a worker's next socket listening while it hangs up the previous one, or answer from a spare socket with `503`.
+  - Neither was the point. Measured with 20 clients reconnecting back to back, there were two causes:
+    - The EMAC had 8 receive buffers. Connections that arrive together overflowed them, and a lost SYN is sent again after 1 s: one in four was lost already with 8 clients. Now there are 24, and 16 in 8000 are lost with 20 clients.
+    - embassy-net takes every frame there is before any other task runs, so the FINs of 20 clients and their next SYNs went through before a worker could listen again. `firmware/src/net.rs` now hands it 2 frames at a time.
+  - With two workers more than clients (22), none of 8000 requests was refused; with 20 workers, 2 of 2000.
+  - Spare sockets, tried first, made no difference once the frames came in small batches.
+- [x] Counters in `/status`: frames sent per channel, captures, decode failures, refused requests, link drops, last reset reason.
+- [x] Network configuration stored in flash (`esp-storage`): static address or DHCP, hostname; set from the console.
+  - Done (`core/src/settings.rs`, `firmware/src/settings.rs`): one record with a CRC in the first sector of the `nvs` partition, applied at the next boot. A record that cannot be read means DHCP and the default hostname.
+- [x] mDNS announcement of `irdra-XXXXXX.local` and an `_irdra._tcp` service, so hosts find boards without a DHCP reservation.
+  - Done (`core/src/mdns.rs`, `firmware/src/mdns.rs`), without probing for name conflicts. Checked with Avahi: the name resolves and the service is listed with its address, port and version.
+- [x] Version from `git describe` embedded at build time and reported by `/status` and the console banner.
+
+Found on the way: encoding a code took 12 KiB of stack in the arbiter's interrupt, on top of whatever task it interrupted, because signals of 2 KiB were passed by value. Encoders now build short frames, copied into the transmitter's signal in place.
+Measured by filling the stack with a pattern: 11.7 KiB used at most by sending, 12.7 KiB while saving the settings, of 30 KiB (the last 4 KiB are beyond the stack guard).
+
+Exit check:
+
+- [x] `tools/loopback.py <IP>` with the channel 0 LED at the receivers: the encoders' output path and the arbiter's loop have changed since it last passed.
+  - 136 checks of 136 on channel 0, and as many on channels 14 and 15.
+- [x] Unplug the cable and plug it back in: `linkDrops` in `/status` goes up by one, and `irdra-XXXXXX.local` answers again.
+
+Status: done, checked on the board.
 
 ## Later
 

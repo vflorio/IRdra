@@ -1,7 +1,7 @@
 //! The HTTP API: routes, JSON bodies, and [`serve`], the whole request-to-response function.
 //!
-//! The firmware feeds `serve` the bytes received on a connection and a snapshot of the board, and
-//! writes back whatever it returns; it knows nothing of routes or JSON.
+//! The firmware feeds `serve` the bytes received on a connection, does what it returns, and writes
+//! back the reply rendered here; it knows nothing of routes or JSON.
 
 use core::fmt::{Display, Write};
 
@@ -13,11 +13,11 @@ use crate::http::{self, HttpError, Limits, Method, Parsed, Request, Response, St
 use crate::net::{Duplex, Ipv4Config, LinkStatus};
 use crate::sched::{LANES, Outcome};
 use crate::send::SendError;
-use crate::status::BoardStatus;
+use crate::status::{BoardStatus, Counters};
 use crate::text::SliceWriter;
 
-/// Largest JSON body the board produces.
-pub const BODY_MAX: usize = 512;
+/// Largest JSON body the board produces, captures aside: `/status`, with every counter at its longest.
+pub const BODY_MAX: usize = 864;
 
 /// How long `POST /learn` waits for a key press when the request does not say, and at most.
 pub const LEARN_TIMEOUT_DEFAULT_MS: u32 = 10_000;
@@ -82,6 +82,8 @@ pub enum Served<'a> {
     Reply(usize),
     /// Not even an error response fits in the output buffer: close without replying.
     Abort,
+    /// Reply with [`reply_status`].
+    Status,
     /// Queue `body` on `lane` with [`crate::queue::Queue::accept`], and reply with [`reply_sent`]
     /// once it is done, or [`reply_send_error`] at once.
     Send { lane: Channel, body: &'a [u8] },
@@ -97,21 +99,26 @@ pub enum Served<'a> {
 }
 
 /// Serves the bytes `received` so far on a connection, writing any response into `out`. What
-/// needs the scheduler comes back as an action.
-pub fn serve<'a>(received: &'a [u8], limits: Limits, board: &BoardStatus<'_>, out: &mut [u8]) -> Served<'a> {
+/// takes more than the request comes back as an action.
+pub fn serve<'a>(received: &'a [u8], limits: Limits, out: &mut [u8]) -> Served<'a> {
     let request = match http::parse_request(received, limits) {
         Ok(Parsed::Incomplete { size }) => return Served::NeedMore { size },
         Ok(Parsed::Complete(request)) => request,
         Err(error) => return reply_error(error, out),
     };
     match route(&request) {
-        Ok(Route::Status) => reply(Status::Ok, &StatusBody::from(board), out),
+        Ok(Route::Status) => Served::Status,
         Ok(Route::Send(lane)) => Served::Send { lane, body: request.body },
         Ok(Route::Cancel(lane)) => Served::Cancel { lane },
         Ok(Route::Learn { timeout_ms }) => Served::Learn { timeout_ms },
         Ok(Route::Events) => Served::Events,
         Err(error) => reply_error(error, out),
     }
+}
+
+/// The reply to `/status`.
+pub fn reply_status(board: &BoardStatus<'_>, out: &mut [u8]) -> Served<'static> {
+    reply(Status::Ok, &StatusBody::from(board), out)
 }
 
 /// The reply to a send request whose job has ended. A failure is a bug, not a bad request: `500`.
@@ -333,11 +340,30 @@ fn text<const N: usize>(value: impl Display) -> Text<N> {
 struct StatusBody<'a> {
     version: &'a str,
     uptime_ms: u64,
+    last_reset: &'static str,
     hostname: &'a str,
     mac: Text<17>,
     link: LinkBody,
     ipv4: Option<Ipv4Body>,
     queued: [u8; LANES],
+    counters: CountersBody,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CountersBody {
+    frames_sent: [u32; LANES],
+    captures: u32,
+    undecoded: u32,
+    refused: u32,
+    link_drops: u32,
+}
+
+impl From<&Counters> for CountersBody {
+    fn from(counters: &Counters) -> Self {
+        let &Counters { frames_sent, captures, undecoded, refused, link_drops } = counters;
+        Self { frames_sent, captures, undecoded, refused, link_drops }
+    }
 }
 
 #[derive(Serialize)]
@@ -361,11 +387,13 @@ impl<'a> From<&BoardStatus<'a>> for StatusBody<'a> {
         Self {
             version: board.version,
             uptime_ms: board.uptime_ms,
+            last_reset: board.last_reset.name(),
             hostname: board.identity.hostname.as_str(),
             mac: text(board.identity.mac),
             link: LinkBody::from(board.link),
             ipv4: board.ipv4.map(Ipv4Body::from),
             queued: board.queued,
+            counters: CountersBody::from(&board.counters),
         }
     }
 }
@@ -398,6 +426,7 @@ mod tests {
 
     use super::*;
     use crate::net::{Identity, Speed};
+    use crate::status::ResetReason;
 
     const LIMITS: Limits = Limits { head: 1024, total: 2048 };
 
@@ -409,6 +438,7 @@ mod tests {
         BoardStatus {
             version: "0.1.0",
             uptime_ms: 12_345,
+            last_reset: ResetReason::PowerOn,
             identity,
             link: LinkStatus::Up { speed: Speed::Mbps100, duplex: Duplex::Full },
             ipv4: Some(Ipv4Config {
@@ -417,13 +447,24 @@ mod tests {
                 gateway: Some(Ipv4Addr::new(192, 168, 1, 1)),
             }),
             queued: core::array::from_fn(|lane| u8::from(lane == 3)),
+            counters: Counters {
+                frames_sent: core::array::from_fn(|lane| if lane == 3 { 42 } else { 0 }),
+                captures: 5,
+                undecoded: 1,
+                refused: 2,
+                link_drops: 0,
+            },
         }
     }
 
     /// Serves `request` and splits the reply into head and body.
     fn exchange(request: &[u8], board: &BoardStatus<'_>) -> (String, String) {
         let mut out = [0u8; 1024];
-        let Served::Reply(n) = serve(request, LIMITS, board, &mut out) else { panic!("no reply") };
+        let served = match serve(request, LIMITS, &mut out) {
+            Served::Status => reply_status(board, &mut out),
+            served => served,
+        };
+        let Served::Reply(n) = served else { panic!("no reply: {served:?}") };
         let reply = core::str::from_utf8(&out[..n]).unwrap();
         let (head, body) = reply.split_once("\r\n\r\n").unwrap();
         (head.to_owned(), body.to_owned())
@@ -436,10 +477,13 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
         assert_eq!(
             body,
-            r#"{"version":"0.1.0","uptimeMs":12345,"hostname":"irdra-123459","mac":"24:0a:c4:12:34:59","#.to_owned()
+            r#"{"version":"0.1.0","uptimeMs":12345,"lastReset":"powerOn","#.to_owned()
+                + r#""hostname":"irdra-123459","mac":"24:0a:c4:12:34:59","#
                 + r#""link":{"up":true,"speedMbps":100,"duplex":"full"},"#
                 + r#""ipv4":{"address":"192.168.1.50","prefixLen":24,"gateway":"192.168.1.1"},"#
-                + r#""queued":[0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0]}"#
+                + r#""queued":[0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0],"#
+                + r#""counters":{"framesSent":[0,0,0,42,0,0,0,0,0,0,0,0,0,0,0,0],"#
+                + r#""captures":5,"undecoded":1,"refused":2,"linkDrops":0}}"#
         );
     }
 
@@ -449,6 +493,28 @@ mod tests {
         let board = BoardStatus { link: LinkStatus::Down, ipv4: None, ..board(&id) };
         let (_, body) = exchange(b"GET /status HTTP/1.1\r\n\r\n", &board);
         assert!(body.contains(r#""link":{"up":false,"speedMbps":null,"duplex":null},"ipv4":null,"#), "{body}");
+    }
+
+    #[test]
+    fn the_longest_status_fits() {
+        let id = identity().named(Some("h".repeat(crate::net::HOSTNAME_MAX).parse().unwrap()));
+        let far = Ipv4Addr::new(192, 168, 100, 100);
+        let board = BoardStatus {
+            version: "0.1.0+0123456789abcdef0123456789abcdef01234567-dirty",
+            uptime_ms: u64::MAX,
+            last_reset: ResetReason::StuckTask,
+            ipv4: Some(Ipv4Config { address: far, prefix_len: 24, gateway: Some(far) }),
+            counters: Counters {
+                frames_sent: [u32::MAX; LANES],
+                captures: u32::MAX,
+                undecoded: u32::MAX,
+                refused: u32::MAX,
+                link_drops: u32::MAX,
+            },
+            ..board(&id)
+        };
+        let (head, body) = exchange(b"GET /status HTTP/1.1\r\n\r\n", &board);
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n") && body.ends_with("}}"), "{head} {body}");
     }
 
     #[test]
@@ -475,9 +541,8 @@ mod tests {
 
     #[test]
     fn incomplete_request_needs_more() {
-        let id = identity();
         let mut out = [0u8; 1024];
-        let mut size = |request| match serve(request, LIMITS, &board(&id), &mut out) {
+        let mut size = |request| match serve(request, LIMITS, &mut out) {
             Served::NeedMore { size } => size,
             served => panic!("{served:?}"),
         };
@@ -489,9 +554,7 @@ mod tests {
     fn output_too_small_for_status_falls_back_to_500() {
         let id = identity();
         let mut out = [0u8; 160];
-        let Served::Reply(n) = serve(b"GET /status HTTP/1.1\r\n\r\n", LIMITS, &board(&id), &mut out) else {
-            panic!("no reply")
-        };
+        let Served::Reply(n) = reply_status(&board(&id), &mut out) else { panic!("no reply") };
         assert!(out[..n].starts_with(b"HTTP/1.1 500 "));
     }
 
@@ -499,12 +562,11 @@ mod tests {
     fn output_too_small_for_anything_aborts() {
         let id = identity();
         let mut out = [0u8; 16];
-        assert_eq!(serve(b"GET /status HTTP/1.1\r\n\r\n", LIMITS, &board(&id), &mut out), Served::Abort);
+        assert_eq!(reply_status(&board(&id), &mut out), Served::Abort);
     }
 
     fn served<'a>(request: &'a [u8], out: &mut [u8]) -> Served<'a> {
-        let id = identity();
-        serve(request, LIMITS, &board(&id), out)
+        serve(request, LIMITS, out)
     }
 
     fn reply_text(served: Served<'_>, out: &[u8]) -> String {

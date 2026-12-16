@@ -1106,9 +1106,11 @@ dependencies = [
  "esp-hal",
  "esp-println",
  "esp-rtos",
+ "esp-storage",
  "heapless 0.9.4",
  "irdra-core",
  "log",
+ "portable-atomic",
  "static_cell",
 ]
 

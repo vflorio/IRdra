@@ -82,10 +82,8 @@ impl Queue {
 
     /// Builds the signal of a key to send into `signal`, and gives its frames back to the pool.
     /// Then report it with [`Self::sent`], or with [`Self::failed`], also if this fails.
-    // A signal is about 2 KiB: built here, its copies stay out of the caller's stack frame.
-    #[inline(never)]
-    pub fn load(&mut self, key: Key, toggle: Toggle, signal: &mut Option<Signal>) -> Result<(), FrameError> {
-        let built = key.signal(toggle, &self.pool).map(|built| *signal = Some(built));
+    pub fn load(&mut self, key: Key, toggle: Toggle, signal: &mut Signal) -> Result<(), FrameError> {
+        let built = key.load(toggle, &self.pool, signal);
         key.release(&mut self.pool);
         built
     }
@@ -150,9 +148,9 @@ mod tests {
     /// Takes the key due at `now_us` and loads its signal.
     fn load_next(queue: &mut Queue, now_us: u64) -> Signal {
         let Decision::Send { key, toggle, .. } = queue.next(now_us) else { panic!("nothing due") };
-        let mut signal = None;
+        let mut signal = Signal::EMPTY;
         queue.load(key, toggle, &mut signal).unwrap();
-        signal.unwrap()
+        signal
     }
 
     #[test]

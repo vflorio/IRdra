@@ -14,6 +14,7 @@
 use core::task::Context;
 
 use esp_backtrace as _;
+// For `custom_halt`, which esp-backtrace calls after a panic: here too, the board restarts.
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
 use esp_hal::efuse;
@@ -24,6 +25,7 @@ use esp_hal::ethernet::phy::{BMCR, BMSR, MdioBus, PHYIDR1, PHYIDR2, Phy, PhyErro
 use esp_hal::ethernet::{Ethernet, EthernetDmaStorage, RmiiPinBundle};
 use esp_hal::gpio::{Level, Output, OutputConfig};
 use esp_hal::main;
+use irdra as _;
 use log::{error, info, warn};
 
 esp_bootloader_esp_idf::esp_app_desc!();
@@ -146,10 +148,7 @@ fn main() -> ! {
             }
         }
     };
-    info!(
-        "EMAC up, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    );
+    info!("EMAC up, MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
 
     let mut last: Option<LinkState> = None;
     loop {

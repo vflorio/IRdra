@@ -5,6 +5,8 @@ use core::fmt;
 use crate::channel::{Channel, InvalidChannel};
 use crate::code::{Code, CodeError};
 use crate::key::HOLD_MAX_MS;
+use crate::net::{Hostname, HostnameError};
+use crate::settings::{AddressError, Addressing, Settings, parse_static};
 
 /// Longest line the console accepts.
 pub const LINE_MAX: usize = 64;
@@ -45,7 +47,7 @@ impl LineEditor {
 }
 
 /// A console command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     /// A bare channel number: select it on the mux.
     Select(Channel),
@@ -56,10 +58,36 @@ pub enum Command {
     /// `loopback <channel>`: send every protocol on a channel whose LED is at the receivers, and
     /// compare what comes back.
     Loopback(Channel),
+    /// `net`: show the network settings.
+    ShowNet,
+    /// `net` and a change: keep it in flash, for the next boot.
+    SetNet(NetChange),
+    /// `reboot`: restart the board.
+    Reboot,
+}
+
+/// A change to the network settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetChange {
+    /// `net dhcp`, or `net static <address>/<prefix> [gateway]`.
+    Addressing(Addressing),
+    /// `net hostname <name>`, or `net hostname default`.
+    Hostname(Option<Hostname>),
+}
+
+impl NetChange {
+    /// `settings` with this change made.
+    pub fn apply(self, settings: Settings) -> Settings {
+        match self {
+            Self::Addressing(addressing) => Settings { addressing, ..settings },
+            Self::Hostname(hostname) => Settings { hostname, ..settings },
+        }
+    }
 }
 
 pub const SEND_USAGE: &str = "send <channel> <code> [holdMs]";
 pub const LOOPBACK_USAGE: &str = "loopback <channel>";
+pub const NET_USAGE: &str = "net [dhcp | static <address>/<prefix> [gateway] | hostname <name> | hostname default]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandError {
@@ -69,6 +97,10 @@ pub enum CommandError {
     SendUsage,
     /// `loopback` without its channel, or with more words.
     LoopbackUsage,
+    /// `net` followed by something else than a change.
+    NetUsage,
+    Address(AddressError),
+    Hostname(HostnameError),
     Code(CodeError),
     /// `holdMs` is not a number, or over [`HOLD_MAX_MS`].
     Hold,
@@ -80,13 +112,16 @@ impl fmt::Display for CommandError {
             Self::NotAChannelNumber => {
                 write!(
                     f,
-                    "expected a channel number 0-{}, {SEND_USAGE}, learn, or {LOOPBACK_USAGE}",
+                    "expected a channel number 0-{}, {SEND_USAGE}, learn, {LOOPBACK_USAGE}, net, or reboot",
                     Channel::COUNT - 1
                 )
             }
             Self::Channel(e) => e.fmt(f),
             Self::SendUsage => write!(f, "usage: {SEND_USAGE}"),
             Self::LoopbackUsage => write!(f, "usage: {LOOPBACK_USAGE}"),
+            Self::NetUsage => write!(f, "usage: {NET_USAGE}"),
+            Self::Address(e) => e.fmt(f),
+            Self::Hostname(e) => e.fmt(f),
             Self::Code(e) => write!(f, "code: {e}"),
             Self::Hold => write!(f, "holdMs must be a number of milliseconds up to {HOLD_MAX_MS}"),
         }
@@ -105,8 +140,26 @@ pub fn parse_command(line: &str) -> Result<Command, CommandError> {
         (Some("loopback"), Some(lane), None, ..) => channel(lane).map(Command::Loopback),
         (Some("loopback"), ..) => Err(CommandError::LoopbackUsage),
         (Some("learn"), None, ..) => Ok(Command::Learn),
+        (Some("reboot"), None, ..) => Ok(Command::Reboot),
+        (Some("net"), None, ..) => Ok(Command::ShowNet),
+        (Some("net"), Some(setting), value, more, None) => net_change(setting, value, more).map(Command::SetNet),
+        (Some("net"), ..) => Err(CommandError::NetUsage),
         (Some(word), None, ..) => channel(word).map(Command::Select),
         _ => Err(CommandError::NotAChannelNumber),
+    }
+}
+
+fn net_change(setting: &str, value: Option<&str>, more: Option<&str>) -> Result<NetChange, CommandError> {
+    match (setting, value, more) {
+        ("dhcp", None, _) => Ok(NetChange::Addressing(Addressing::Dhcp)),
+        ("static", Some(address), gateway) => parse_static(address, gateway)
+            .map(|cfg| NetChange::Addressing(Addressing::Static(cfg)))
+            .map_err(CommandError::Address),
+        ("hostname", Some("default"), None) => Ok(NetChange::Hostname(None)),
+        ("hostname", Some(name), None) => {
+            name.parse().map(|name| NetChange::Hostname(Some(name))).map_err(CommandError::Hostname)
+        }
+        _ => Err(CommandError::NetUsage),
     }
 }
 
@@ -169,6 +222,37 @@ mod tests {
     fn learn_command() {
         assert_eq!(parse_command(" learn "), Ok(Command::Learn));
         assert_eq!(parse_command("learn 3"), Err(CommandError::NotAChannelNumber));
+    }
+
+    #[test]
+    fn net_commands() {
+        assert_eq!(parse_command("net"), Ok(Command::ShowNet));
+        let change = |line| match parse_command(line) {
+            Ok(Command::SetNet(change)) => change,
+            other => panic!("{line}: {other:?}"),
+        };
+        let fixed = change("net static 192.168.1.50/24 192.168.1.1").apply(Settings::default());
+        assert_eq!(fixed.to_string(), "default hostname, static address 192.168.1.50/24 via 192.168.1.1");
+        let named = change("net hostname Rack-2").apply(fixed);
+        assert_eq!(named.to_string(), "hostname rack-2, static address 192.168.1.50/24 via 192.168.1.1");
+        let dhcp = change("net dhcp").apply(named);
+        assert_eq!(dhcp.to_string(), "hostname rack-2, address from DHCP");
+        assert_eq!(change("net hostname default").apply(dhcp), Settings::default());
+        assert!(change("net static 10.0.0.2/8").apply(Settings::default()).to_string().ends_with("(no gateway)"));
+
+        for line in ["net up", "net static", "net hostname", "net dhcp now", "net hostname a b", "net static a b c"] {
+            assert_eq!(parse_command(line), Err(CommandError::NetUsage), "{line}");
+        }
+        assert_eq!(parse_command("net static 10.0.0.2"), Err(CommandError::Address(AddressError::Syntax)));
+        assert_eq!(parse_command("net hostname a_b"), Err(CommandError::Hostname(HostnameError::Character)));
+        let longest = "net static 255.255.255.255/30 255.255.255.255";
+        assert!(longest.len() <= LINE_MAX);
+    }
+
+    #[test]
+    fn reboot_command() {
+        assert_eq!(parse_command("reboot"), Ok(Command::Reboot));
+        assert_eq!(parse_command("reboot now"), Err(CommandError::NotAChannelNumber));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use embassy_futures::select::select3;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{Instant, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use irdra_core::queue::{Ended, Queue};
 use irdra_core::sched::{Decision, LANES, Outcome, Ticket};
 use irdra_core::send::{Id, SendError};
@@ -18,9 +18,15 @@ use irdra_core::{Channel, Code};
 use log::error;
 
 use crate::tx::{Transmitter, TxError};
+use crate::watchdog::{self, Task};
 
-/// Those who can wait for a job: the 20 HTTP workers and the console.
-pub const CLIENTS: usize = 21;
+/// Those who can wait for a job: the 22 HTTP workers and the console.
+pub const CLIENTS: usize = 23;
+
+/// The arbiter looks at its queue at least this often, so that the watchdog sees it alive.
+const WAIT_MAX: Duration = Duration::from_secs(1);
+/// How late it may be before it is taken for stuck; the transmitter checks in for every frame.
+const ALLOWANCE: Duration = Duration::from_secs(5);
 
 /// The jobs of every channel and the frames of their raw keys (about 68 KiB).
 static QUEUE: Mutex<CriticalSectionRawMutex, Queue> = Mutex::new(Queue::new());
@@ -98,6 +104,7 @@ fn now_us() -> u64 {
 /// Sends every key as it is due, forever.
 pub async fn run(mut tx: Transmitter) -> ! {
     loop {
+        watchdog::check_in(Task::Arbiter, ALLOWANCE);
         if let Some(ch) = SELECT.try_take() {
             tx.select(ch);
         }
@@ -122,20 +129,13 @@ pub async fn run(mut tx: Transmitter) -> ! {
                 ended.into_iter().for_each(report);
                 continue;
             }
-            Decision::Wait { until_us } => Some(Instant::from_micros(until_us)),
+            Decision::Wait { until_us } => Instant::from_micros(until_us),
             // Busy cannot be: every key sent was reported just above.
-            Decision::Idle | Decision::Busy => None,
+            Decision::Idle | Decision::Busy => Instant::MAX,
         };
         drop(queue);
-        select3(due(wake_at), QUEUED.wait(), selection()).await;
-    }
-}
-
-/// Waits until `at`, or forever if nothing is queued.
-async fn due(at: Option<Instant>) {
-    match at {
-        Some(at) => Timer::at(at).await,
-        None => core::future::pending().await,
+        let wake_at = wake_at.min(Instant::now() + WAIT_MAX);
+        select3(Timer::at(wake_at), QUEUED.wait(), selection()).await;
     }
 }
 

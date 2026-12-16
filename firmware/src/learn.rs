@@ -10,6 +10,7 @@ use irdra_core::capture::{Burst, Grouper, Press, RepeatKind, Report};
 use irdra_core::history::History;
 use log::{info, warn};
 
+use crate::counters::{CAPTURES, UNDECODED};
 use crate::rx::{BURSTS, FILLED, FREE, Filled};
 use crate::tx;
 
@@ -66,6 +67,10 @@ fn push(grouper: &mut Grouper, filled: Filled) -> bool {
 async fn publish(press: &Press) {
     let report = Report::new(press, tx::overlaps(press));
     log_report(&report);
+    CAPTURES.add_one();
+    if report.decoded.is_none() {
+        UNDECODED.add_one();
+    }
     if let Err(e) = LEARNED.lock().await.record(&report) {
         warn!("capture not published: {e:?}");
     }

@@ -20,7 +20,8 @@ use irdra_core::Channel;
 use irdra_core::capture::{Press, Transmissions};
 use irdra_core::signal::{DUTY_DEFAULT_PERCENT, FRAME_MAX, Frame, FrameError, Signal, carrier_cycles};
 
-use crate::Mux;
+use crate::watchdog::{self, Task};
+use crate::{Mux, counters};
 
 /// RMT entries of the longest frame: one per mark and space pair.
 pub const PULSES_MAX: usize = FRAME_MAX / 2;
@@ -33,6 +34,9 @@ const TICK_HZ: u32 = 1_000_000;
 
 /// Carrier the channel starts with, until the first key sets its own.
 const CARRIER_START_HZ: u32 = 38_000;
+
+/// How late the end of a frame may be before the arbiter is taken for stuck.
+const FRAME_ALLOWANCE: Duration = Duration::from_secs(2);
 
 /// Why a key could not be transmitted. Each is a bug, not a bad request: requests are validated
 /// before they reach the transmitter.
@@ -50,14 +54,14 @@ pub enum TxError {
 /// future or on the stack.
 pub struct TxMemory {
     /// The signal of the key being sent.
-    signal: Option<Signal>,
+    signal: Signal,
     /// The frame being sent, as RMT entries.
     pulses: [PulseCode; PULSES_MAX],
 }
 
 impl TxMemory {
     pub const fn new() -> Self {
-        Self { signal: None, pulses: [PulseCode::end_marker(); PULSES_MAX] }
+        Self { signal: Signal::EMPTY, pulses: [PulseCode::end_marker(); PULSES_MAX] }
     }
 }
 
@@ -115,7 +119,7 @@ impl Transmitter {
     }
 
     /// Where the signal of the next key goes, before [`Self::send`].
-    pub fn signal(&mut self) -> &mut Option<Signal> {
+    pub fn signal(&mut self) -> &mut Signal {
         &mut self.mem.signal
     }
 
@@ -124,7 +128,6 @@ impl Transmitter {
     pub async fn send(&mut self, lane: Channel, hold_ms: u32) -> Result<Sent, TxError> {
         let Self { rmt, mux, source_hz, divider, carrier, mem } = self;
         let TxMemory { signal, pulses } = &mut **mem;
-        let signal = signal.as_ref().ok_or(TxError::Frame(FrameError::NoMark))?;
         mux.select(lane);
         let wanted = signal.carrier_cycles(*source_hz);
         if wanted != *carrier {
@@ -135,11 +138,13 @@ impl Transmitter {
         let repeats = signal.repeats_for(hold_ms.saturating_mul(1000));
         let mut frame = signal.intro();
         let first = play(rmt, pulses, frame, Instant::MIN).await?;
+        counters::frame_sent(lane);
         let mut start = first;
         transmitted(|sent| sent.add(first.as_micros(), marks_end(start, frame).as_micros()));
         if let Some(repeat) = signal.repeat() {
             for _ in 0..repeats {
                 start = play(rmt, pulses, repeat, start + length(frame)).await?;
+                counters::frame_sent(lane);
                 frame = repeat;
                 transmitted(|sent| sent.extend(marks_end(start, frame).as_micros()));
             }
@@ -181,6 +186,8 @@ async fn play(
         *entry = PulseCode::try_new(Level::High, mark, Level::Low, space).ok_or(TxError::Duration)?;
         n += 1;
     }
+    let wait = at.saturating_duration_since(Instant::now());
+    watchdog::check_in(Task::Arbiter, wait + length(frame) + FRAME_ALLOWANCE);
     Timer::at(at).await;
     let start = Instant::now();
     rmt.transmit(&pulses[..n]).await.map_err(TxError::Rmt)?;

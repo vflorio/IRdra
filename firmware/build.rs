@@ -1,8 +1,39 @@
+use std::process::Command;
+
 fn main() {
+    embed_version();
     linker_be_nice();
     check_xtensa_linker_available();
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
+}
+
+/// Sets `IRDRA_VERSION` to the crate's version and the commit it was built from, as in
+/// `0.1.0+b64f177`, with `-dirty` if files under version control were changed since.
+fn embed_version() {
+    let version = std::env::var("CARGO_PKG_VERSION").expect("set by cargo");
+    // No tags: the number is the crate's.
+    let commit = git(&["describe", "--always", "--dirty", "--exclude=*"]);
+    let version = commit.map_or(version.clone(), |commit| format!("{version}+{commit}"));
+    println!("cargo:rustc-env=IRDRA_VERSION={version}");
+
+    // A commit and a change of branch both write to the log of HEAD, and staging to the index.
+    for file in ["logs/HEAD", "index"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", file]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    // Whatever is compiled in may make the tree dirty.
+    for path in ["build.rs", "src", "Cargo.toml", "Cargo.lock", "../core/src", "../core/Cargo.toml"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+}
+
+/// The output of a git command; `None` without git, or outside a repository.
+fn git(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok().filter(|output| output.status.success())?;
+    let text = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+    (!text.is_empty()).then_some(text)
 }
 
 #[cfg(unix)]
@@ -10,17 +41,11 @@ fn check_xtensa_linker_available() {
     println!("cargo:rerun-if-env-changed=PATH");
 
     let target = std::env::var("TARGET").unwrap_or_default();
-    println!(
-        "cargo:rerun-if-env-changed={}",
-        cargo_linker_env_var(&target)
-    );
+    println!("cargo:rerun-if-env-changed={}", cargo_linker_env_var(&target));
 
     let linker = xtensa_linker(&target);
 
-    let error = match std::process::Command::new(&linker)
-        .arg("--version")
-        .output()
-    {
+    let error = match std::process::Command::new(&linker).arg("--version").output() {
         Ok(_) => return,
         Err(error) => error,
     };
@@ -125,8 +150,5 @@ fn linker_be_nice() {
         std::process::exit(0);
     }
 
-    println!(
-        "cargo:rustc-link-arg=-Wl,--error-handling-script={}",
-        std::env::current_exe().unwrap().display()
-    );
+    println!("cargo:rustc-link-arg=-Wl,--error-handling-script={}", std::env::current_exe().unwrap().display());
 }

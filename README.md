@@ -46,6 +46,10 @@ The PHY must be powered **after** the RMII clock is running: its nRST is only pu
 ```
 core/       irdra-core: no_std, no hardware, tested on the host with `cargo test`
   net         board identity (MAC, hostname), link and IPv4 state
+  settings    the network settings: which make sense, and how they are stored in flash
+  mdns        the answers to mDNS queries: the board's name, its address, its service
+  watch       which tasks are alive, and which is late
+  status      what /status reports: counters, the cause of the last reset
   http        HTTP/1.1 request parsing and response rendering
   console     line editing and command parsing for the bench console
   code        IR code notation: parse and format `protocol:device[.subdevice]:function`
@@ -66,7 +70,12 @@ firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol know
   tx          RMT transmitter: frames out, carrier, timing between frames
   rx          RMT receiver + PCNT: frames in, carrier count
   phy         LAN8710A power sequencing and paced link polling
-  net         Ethernet bring-up, DHCP, HTTP server
+  net         the Ethernet driver as the network stack sees it
+  mdns        the mDNS responder: queries in, answers out
+  settings    the network settings in flash
+  watchdog    reboots the board when a task or the whole firmware hangs
+  reset       restarts the board and remembers why
+  counters    what happened since boot, for /status
   console     serial bench console
 tools/      host scripts, Python standard library only
   irdra       client of the HTTP API, for the other tools
@@ -98,6 +107,8 @@ Everything that can be tested without a chip lives in `core/`; `firmware/` only 
 - **scheduler**: owns the transmitter and the mux; the only task that touches them. It runs in an interrupt, as the receiver's task does, over all the others, so that a frame starts on time while a long request is being parsed.
 - **learner**: owns the receivers; turns raw captures into reports and publishes them to the waiting `/learn` requests and `/events` subscribers.
 - **console**: the serial bench console, which calls the same entry points as the HTTP API.
+- **mdns**: answers for `<hostname>.local` and announces the `_irdra._tcp` service.
+- **watchdog**: the scheduler, the network stack and the executor of the other tasks check in, each saying when it will again. If one is late the board restarts. The same task feeds the hardware watchdog, which resets the chip if the whole firmware hangs for 5 s. After a panic the board restarts too.
 
 ### IR codes
 
@@ -180,7 +191,7 @@ JSON over HTTP/1.1, no authentication: the board belongs on a trusted network.
 | `POST /channels/{n}/cancel` | drop the lane's queued jobs and stop the running one after its current key |
 | `POST /learn?timeoutMs=10000` | reply with the next key press seen by the receivers |
 | `GET /events` | server-sent events: one `capture` event per key press, for learning sessions |
-| `GET /status` | firmware version, uptime, link, jobs on each channel, counters |
+| `GET /status` | firmware version, uptime, cause of the last reset, link, jobs on each channel, counters |
 
 A send request:
 
@@ -234,6 +245,13 @@ The `id` counts the key presses since boot, the same for every subscriber: a cli
 After 15 s without a key press the stream carries a `: keep-alive` comment, so a client that hears nothing for longer knows the board is gone.
 One subscriber too many gets `503`.
 
+`GET /status`, besides what the [example below](#firmware) shows:
+
+- `lastReset` is why the board last started: `powerOn` (the reset button and opening the serial port count as well), `reboot` (from the console), `panic`, `stuckTask` (a task stopped checking in), `watchdog` (the whole firmware hung), `brownOut` or `other`.
+- `counters` count from boot: `framesSent` on each channel, repeats included; `captures`, the key presses seen by the receivers, and `undecoded`, those no decoder matched; `refused`, the requests answered with an error status; `linkDrops`.
+
+A client that sends nothing for 5 s while its request is incomplete is disconnected.
+
 ### Limits
 
 Initial sizes, to be tuned once memory use is measured:
@@ -245,7 +263,7 @@ Initial sizes, to be tuned once memory use is measured:
 | size of a request, head included | 8 KiB, enough for any raw key; over 1 KiB, one at a time is received |
 | durations per raw frame | 512 (the RMT memory of a channel) |
 | raw frames held at once, all lanes | 32 |
-| concurrent HTTP connections | 20 (16 waiting senders, plus status, learning and events) |
+| concurrent HTTP connections | 22 (16 waiting senders, status, learning and events, and two to spare) |
 | `/events` subscribers | 3 (each holds a connection while it stays) |
 | longest mark in a raw frame | 20 ms, to keep the LEDs out of continuous drive |
 
@@ -257,15 +275,17 @@ Initial sizes, to be tuned once memory use is measured:
 ## Firmware
 
 Rust, bare metal on [esp-hal](https://github.com/esp-rs/esp-hal), in [firmware/](firmware/).
-For now it joins the network over DHCP, answers `GET /status`, transmits keys and captures them: `POST /channels/{n}/send` queues a request's keys on channel `n` and replies when they are out, `POST /channels/{n}/cancel` drops them, `POST /learn` replies with the next key press the receivers see, and `GET /events` streams all of them.
+It joins the network, over DHCP unless [set otherwise](#network-settings), answers `GET /status`, transmits keys and captures them: `POST /channels/{n}/send` queues a request's keys on channel `n` and replies when they are out, `POST /channels/{n}/cancel` drops them, `POST /learn` replies with the next key press the receivers see, and `GET /events` streams all of them.
 Requests for different channels share the transmitter key by key. A client that disconnects before its reply does not cancel its job.
 
 ```sh
 curl http://<board address>/status
-# {"version":"0.1.0","uptimeMs":12345,"hostname":"irdra-123459","mac":"24:0a:c4:12:34:59",
+# {"version":"0.1.0+b64f177","uptimeMs":12345,"lastReset":"powerOn",
+#  "hostname":"irdra-123459","mac":"24:0a:c4:12:34:59",
 #  "link":{"up":true,"speedMbps":100,"duplex":"full"},
 #  "ipv4":{"address":"192.168.1.50","prefixLen":24,"gateway":"192.168.1.1"},
-#  "queued":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}   jobs on each channel
+#  "queued":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],   jobs on each channel
+#  "counters":{"framesSent":[3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"captures":0,"undecoded":0,"refused":0,"linkDrops":0}}
 
 curl -X POST http://<board address>/channels/0/send -d '{"id":"power","keys":[{"code":"nec1:4:8"}]}'
 # {"id":"power","ok":true,"waitMs":1,"durationMs":67}
@@ -273,8 +293,17 @@ curl -X POST http://<board address>/channels/0/send -d '{"id":"power","keys":[{"
 curl -N http://<board address>/events   # one event per key press, Ctrl+C to quit
 ```
 
-The address and hostname are logged on the console when DHCP completes.
-On the serial console, a number from 0 to 15 selects that channel on the mux (S0–S3, with SIG low) until the next key is sent, `send <channel> <code> [holdMs]` transmits one key, `learn` prints the next key press in full, and `loopback <channel>` runs the [loopback check](#loopback-check).
+The version is that of the crate and the commit it was built from, with `-dirty` if files had been changed since.
+
+The board answers to its name, `irdra-` and the last three bytes of its MAC, wherever the host resolves `.local` names (mDNS); its address is also logged on the console. To list the boards of a network:
+
+```sh
+curl http://irdra-123459.local/status
+avahi-browse -rt _irdra._tcp           # Linux
+dns-sd -B _irdra._tcp                  # macOS
+```
+
+On the serial console, a number from 0 to 15 selects that channel on the mux (S0–S3, with SIG low) until the next key is sent, `send <channel> <code> [holdMs]` transmits one key, `learn` prints the next key press in full, `loopback <channel>` runs the [loopback check](#loopback-check), `net` shows and changes the [network settings](#network-settings), and `reboot` restarts the board.
 Every key press the receivers see is also logged on the console in one line, with its decoded code and carrier.
 
 ### Setup
@@ -317,6 +346,21 @@ The script sources `~/export-esp.sh` on its own.
 ```
 
 Without `-p`, `console.sh` uses the only `/dev/ttyUSB*` or `/dev/ttyACM*` it finds, and `flash.sh` lets espflash pick the board it recognizes.
+
+### Network settings
+
+Set from the serial console, kept in flash (the `nvs` partition, which flashing the firmware does not touch), and applied at the next boot:
+
+```
+net                                        show the settings
+net static 192.168.1.50/24 192.168.1.1     a fixed address, and the gateway if there is one
+net dhcp                                   back to DHCP
+net hostname rack-2                        another name, for DHCP and mDNS
+net hostname default                       back to irdra-xxxxxx
+reboot                                     apply them
+```
+
+Two boards must not be given the same name: the board does not check. If the settings in flash cannot be read, it starts with the defaults. Saving can delay a key being sent by some tens of milliseconds.
 
 ### Learn a remote
 

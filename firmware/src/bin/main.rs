@@ -9,10 +9,12 @@
 //! - `learner`: bursts into key presses, each decoded, logged and kept for `/learn` and
 //!   `/events`;
 //! - `net_runner`: the embassy-net stack over the EMAC;
-//! - `net_watch`: logs the DHCP address as it comes and goes;
+//! - `net_watch`: logs the board's address as it comes and goes;
+//! - `mdns_responder`: the board's name and service, for hosts that look for it;
 //! - `http_worker`, [`HTTP_WORKERS`] of them: one TCP socket each, request bytes into
 //!   `api::serve`, its reply back out; a send request goes to the queue, and its worker waits for
-//!   the job to end.
+//!   the job to end;
+//! - `watchdog` and `pulse`: reboot the board if it hangs.
 
 #![no_std]
 #![no_main]
@@ -29,7 +31,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_net::tcp::{self, TcpSocket};
-use embassy_net::{DhcpConfig, Runner, StackResources, StaticConfigV4};
+use embassy_net::{DhcpConfig, Ipv4Cidr, Runner, StackResources, StaticConfigV4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_time::{Duration, Instant, with_timeout};
@@ -45,41 +47,53 @@ use esp_hal::pcnt::Pcnt;
 use esp_hal::peripherals::Peripherals;
 use esp_hal::rmt::{PulseCode, Rmt};
 use esp_hal::rng::Rng;
+use esp_hal::rtc_cntl::{Rtc, Rwdt};
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{self, Uart};
 use esp_println::{print, println};
 use esp_rtos::embassy::InterruptExecutor;
-use irdra::Mux;
 use irdra::arbiter::{self, Client};
-use irdra::learn::{self, LEARNED};
-use irdra::net::SoftTxChecksums;
+use irdra::learn::{self, LEARNED, Subscription};
+use irdra::net::BoardEthernet;
 use irdra::phy::{self, BoardPhy};
+use irdra::reset::{self, Cause};
 use irdra::rx::{self, Receiver};
+use irdra::settings::{Store, StoreError};
 use irdra::tx::{Transmitter, TxMemory};
+use irdra::{Mux, counters, mdns, watchdog};
 use irdra_core::api::{self, Served};
 use irdra_core::capture::Grouper;
-use irdra_core::console::{Command, CommandError, Edit, LOOPBACK_USAGE, Line, LineEditor, SEND_USAGE, parse_command};
+use irdra_core::console::{
+    Command, CommandError, Edit, LOOPBACK_USAGE, Line, LineEditor, NetChange, SEND_USAGE, parse_command,
+};
 use irdra_core::history::History;
-use irdra_core::http::{HttpError, Limits};
+use irdra_core::http::{self, HttpError, Limits};
 use irdra_core::loopback::{self, Mismatch, Seen};
 use irdra_core::net::{Identity, Ipv4Config};
-use irdra_core::sched::Outcome;
+use irdra_core::sched::{LANES, Outcome};
 use irdra_core::send::{Id, SendError};
-use irdra_core::status::BoardStatus;
+use irdra_core::settings::{Addressing, Settings};
+use irdra_core::status::{BoardStatus, ResetReason};
 use irdra_core::{Channel, Code};
 use log::{error, info, warn};
 use static_cell::{ConstStaticCell, StaticCell};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The crate's version and the commit: see `build.rs`.
+const VERSION: &str = env!("IRDRA_VERSION");
 
 const HTTP_PORT: u16 = 80;
-/// Connections served at once: 16 waiting senders, plus status, learning and events.
-const HTTP_WORKERS: usize = 20;
-/// A client silent for this long is dropped, so it cannot hold a worker: enforced around every
-/// read, and as the socket's timeout while a reply is written.
+/// Connections served at once: 20 (16 waiting senders, plus status, learning and events), and two
+/// more because a worker is still hanging up for a moment after its client has its reply. The
+/// console has the one client that is left.
+const HTTP_WORKERS: usize = arbiter::CLIENTS - 1;
+/// A client from which nothing comes for this long while its request is incomplete is dropped, so
+/// it cannot hold a worker.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// So is one that does not acknowledge a reply for this long, and a large request must arrive
+/// whole within it.
 ///
 /// smoltcp aborts a connection once its timeout passes without a packet from the client, whether
 /// or not data is waiting to be acknowledged (`TcpSocket::timed_out`, checked on every dispatch).
@@ -101,15 +115,22 @@ const REQUEST_LIMITS: Limits = Limits { head: REQUEST_BUFFER, total: LARGE_REQUE
 const LARGE_REQUEST_WAIT: Duration = Duration::from_secs(5);
 /// Largest response, head and body.
 const RESPONSE_MAX: usize = 1024;
-/// Sockets in the stack: one per HTTP worker, plus DHCP.
-const SOCKETS: usize = HTTP_WORKERS + 1;
+/// Sockets in the stack: one per HTTP worker, plus DHCP and mDNS.
+const SOCKETS: usize = HTTP_WORKERS + 2;
 
-type Eth = SoftTxChecksums<Ethernet<'static, Async, BoardPhy>>;
+type Eth = BoardEthernet<Ethernet<'static, Async, BoardPhy>>;
 type Stack = embassy_net::Stack<'static>;
 
 static IDENTITY: StaticCell<Identity> = StaticCell::new();
-/// DMA descriptors and buffers (about 18 KiB), built in place rather than on the stack.
-static DMA_STORAGE: ConstStaticCell<EthernetDmaStorage<8, 4>> = ConstStaticCell::new(EthernetDmaStorage::new());
+/// Frames the EMAC can receive before the network stack takes them. Those that find no room are
+/// lost, and a lost SYN costs its client a second: 20 clients that connect at once send as many in
+/// a row, and on the board 8 buffers lost one SYN in four from 8 clients, 24 hardly any from 20.
+const ETHERNET_RX_FRAMES: usize = 24;
+const ETHERNET_TX_FRAMES: usize = 4;
+type DmaStorage = EthernetDmaStorage<ETHERNET_RX_FRAMES, ETHERNET_TX_FRAMES>;
+/// DMA descriptors and buffers (about 43 KiB), built in place rather than on the stack.
+static DMA_STORAGE: ConstStaticCell<DmaStorage> = ConstStaticCell::new(DmaStorage::new());
+static MDNS_BUFFERS: ConstStaticCell<mdns::Buffers> = ConstStaticCell::new(mdns::Buffers::new());
 static NET_RESOURCES: NetResources = NetResources(ConstStaticCell::new(StackResources::new()));
 
 /// `StackResources` holds a raw pointer (the DHCP hostname), so it is not `Send` and cannot sit in a
@@ -138,8 +159,8 @@ struct HttpMemory {
 type LargeRequestLock = Mutex<CriticalSectionRawMutex, &'static mut [u8; LARGE_REQUEST_BUFFER]>;
 static LARGE_REQUEST: StaticCell<LargeRequestLock> = StaticCell::new();
 
-/// The 88 KiB of HTTP buffers live in `dram2`, the RAM the bootloader leaves free once the
-/// application runs (96 KiB), which keeps the main DRAM for the statics and the stack. That RAM is
+/// The 96 KiB of HTTP buffers fill `dram2`, the RAM the bootloader leaves free once the
+/// application runs, which keeps the main DRAM for the statics and the stack. That RAM is
 /// not initialised at boot: [`http_memory`] zeroes it.
 #[esp_hal::ram(reclaimed)]
 static mut HTTP_MEMORY: MaybeUninit<HttpMemory> = MaybeUninit::uninit();
@@ -159,8 +180,8 @@ fn http_memory() -> &'static mut HttpMemory {
 }
 
 /// Runs the arbiter and the receiver in an interrupt, over every other task: a frame must start on
-/// time, and the receiver be ready for the next, even while a long request is being parsed. Its priority is that of the peripherals' interrupts, so it never cuts
-/// into the RMT's.
+/// time, and the receiver be ready for the next, even while a long request is being parsed. Its
+/// priority is that of the peripherals' interrupts, so it never cuts into the RMT's.
 static IR_EXECUTOR: StaticCell<InterruptExecutor<1>> = StaticCell::new();
 /// The transmitter's signal and RMT entries (about 3 KiB).
 static TX_MEMORY: ConstStaticCell<TxMemory> = ConstStaticCell::new(TxMemory::new());
@@ -185,14 +206,20 @@ async fn main(spawner: Spawner) -> ! {
 
 /// Starts the scheduler, sets up the hardware and spawns every task.
 fn boot(spawner: Spawner, p: Peripherals) {
+    // First of all, so that a boot that hangs is started over.
+    let mut rwdt = Rtc::new(p.RTC_TIMER).rwdt;
+    watchdog::start(&mut rwdt);
+    let last_reset = reset::reason();
     esp_rtos::start(TimerGroup::new(p.TIMG0).timer0, p.FROM_CPU_INTR0);
 
     // UART0 on the USB-serial bridge, same pins and 115200 baud the bootloader uses. Configured
     // before anything is logged: reconfiguring it cuts off whatever is still in its FIFO.
     let uart = Uart::new(p.UART0, uart::Config::default()).expect("UART0 config").with_rx(p.GPIO3).with_tx(p.GPIO1);
 
-    let identity = &*IDENTITY.init(Identity::from_base_mac(base_mac()));
-    info!("IRdra {VERSION}, {} ({})", identity.hostname, identity.mac);
+    let store = Store::open(p.FLASH);
+    let settings = store.saved().clone();
+    let identity = &*IDENTITY.init(Identity::from_base_mac(base_mac()).named(settings.hostname));
+    log_banner(identity, last_reset);
 
     let out = OutputConfig::default();
     let mux = Mux::new(
@@ -208,8 +235,10 @@ fn boot(spawner: Spawner, p: Peripherals) {
     let tx = Transmitter::new(rmt.channel0, p.GPIO4, mux, source_hz, TX_MEMORY.take()).expect("RMT channel 0");
     let ir_spawner = IR_EXECUTOR.init(InterruptExecutor::new(p.FROM_CPU_INTR1)).start(Priority::Priority1);
     ir_spawner.spawn(arbitrate(tx).expect("arbiter task"));
+    ir_spawner.spawn(watch(rwdt).expect("watchdog task"));
+    spawner.spawn(pulse().expect("pulse task"));
     let [console_client, http_clients @ ..] = arbiter::clients();
-    spawner.spawn(console(uart.into_async(), console_client).expect("console task"));
+    spawner.spawn(console(uart.into_async(), console_client, store).expect("console task"));
 
     // The TSOP's envelope (GPIO5) on RMT channel 4, whose 4 memory blocks follow the transmitter's;
     // the TSMP98000's carrier pulses (GPIO14) on PCNT unit 0.
@@ -233,10 +262,19 @@ fn boot(spawner: Spawner, p: Peripherals) {
         mdio: p.GPIO18,
     };
     match Ethernet::new(p.ETH, DMA_STORAGE.take(), identity.mac.octets(), phy, pins) {
-        Ok(eth) => start_network(spawner, SoftTxChecksums(eth.into_async()), identity, http_clients),
+        Ok(eth) => {
+            let eth = BoardEthernet::new(eth.into_async());
+            let about = About { identity, last_reset };
+            start_network(spawner, eth, about, settings.addressing, http_clients);
+        }
         // The console still works without the network, for bench checks.
         Err(e) => error!("Ethernet init failed, running without network: {e:?}"),
     }
+}
+
+fn log_banner(identity: &Identity, last_reset: ResetReason) {
+    info!("IRdra {VERSION}, {} ({})", identity.hostname, identity.mac);
+    info!("last reset: {}", last_reset.name());
 }
 
 /// The chip's factory base MAC, from which the Ethernet MAC and the hostname are derived.
@@ -246,26 +284,51 @@ fn base_mac() -> [u8; 6] {
     mac
 }
 
-fn start_network(spawner: Spawner, eth: Eth, identity: &'static Identity, clients: [Client; HTTP_WORKERS]) {
-    let mut dhcp = DhcpConfig::default();
-    dhcp.hostname = heapless::String::try_from(identity.hostname.as_str()).ok();
+fn start_network(spawner: Spawner, eth: Eth, about: About, addressing: Addressing, clients: [Client; HTTP_WORKERS]) {
     let rng = Rng::new();
     let seed = (u64::from(rng.random()) << 32) | u64::from(rng.random());
-    let (stack, runner) = embassy_net::new(eth, embassy_net::Config::dhcpv4(dhcp), NET_RESOURCES.0.take(), seed);
+    let config = net_config(addressing, about.identity);
+    let (stack, runner) = embassy_net::new(eth, config, NET_RESOURCES.0.take(), seed);
 
     spawner.spawn(net_runner(runner).expect("net runner task"));
     spawner.spawn(net_watch(stack).expect("net watch task"));
+    spawner.spawn(mdns_responder(stack, about.identity, MDNS_BUFFERS.take()).expect("mDNS task"));
     let HttpMemory { workers, large_request } = http_memory();
     let large = &*LARGE_REQUEST.init(Mutex::new(large_request));
     for (client, buffers) in clients.into_iter().zip(workers) {
-        let worker = Worker { board: Board { stack, identity }, large, client };
+        let worker = Worker { board: Board { stack, about }, large, client };
         spawner.spawn(http_worker(worker, buffers).expect("HTTP worker task"));
+    }
+}
+
+fn net_config(addressing: Addressing, identity: &Identity) -> embassy_net::Config {
+    match addressing {
+        Addressing::Dhcp => {
+            let mut dhcp = DhcpConfig::default();
+            dhcp.hostname = heapless::String::try_from(identity.hostname.as_str()).ok();
+            embassy_net::Config::dhcpv4(dhcp)
+        }
+        Addressing::Static(cfg) => embassy_net::Config::ipv4_static(StaticConfigV4 {
+            address: Ipv4Cidr::new(cfg.address, cfg.prefix_len),
+            gateway: cfg.gateway,
+            dns_servers: Default::default(),
+        }),
     }
 }
 
 #[embassy_executor::task]
 async fn arbitrate(tx: Transmitter) -> ! {
     arbiter::run(tx).await
+}
+
+#[embassy_executor::task]
+async fn watch(rwdt: Rwdt) -> ! {
+    watchdog::run(rwdt).await
+}
+
+#[embassy_executor::task]
+async fn pulse() -> ! {
+    watchdog::pulse().await
 }
 
 #[embassy_executor::task]
@@ -281,6 +344,11 @@ async fn learner(grouper: &'static mut Grouper) -> ! {
 #[embassy_executor::task]
 async fn net_runner(mut runner: Runner<'static, Eth>) -> ! {
     runner.run().await
+}
+
+#[embassy_executor::task]
+async fn mdns_responder(stack: Stack, identity: &'static Identity, buffers: &'static mut mdns::Buffers) -> ! {
+    mdns::run(stack, identity, HTTP_PORT, VERSION, buffers).await
 }
 
 #[embassy_executor::task]
@@ -300,22 +368,36 @@ fn ipv4_config(cfg: &StaticConfigV4) -> Ipv4Config {
     Ipv4Config { address: cfg.address.address(), prefix_len: cfg.address.prefix_len(), gateway: cfg.gateway }
 }
 
+/// What does not change until the next boot.
+#[derive(Clone, Copy)]
+struct About {
+    identity: &'static Identity,
+    last_reset: ResetReason,
+}
+
 /// What `/status` reports on.
 #[derive(Clone, Copy)]
 struct Board {
     stack: Stack,
-    identity: &'static Identity,
+    about: About,
 }
 
 impl Board {
-    async fn status(self) -> BoardStatus<'static> {
+    async fn reply_status(self, response: &mut [u8]) -> Served<'static> {
+        let queued = arbiter::depths().await;
+        api::reply_status(&self.status(queued), response)
+    }
+
+    fn status(self, queued: [u8; LANES]) -> BoardStatus<'static> {
         BoardStatus {
             version: VERSION,
             uptime_ms: Instant::now().as_millis(),
-            identity: self.identity,
+            last_reset: self.about.last_reset,
+            identity: self.about.identity,
             link: phy::link_status(),
             ipv4: self.stack.config_v4().as_ref().map(ipv4_config),
-            queued: arbiter::depths().await,
+            queued,
+            counters: counters::read(),
         }
     }
 }
@@ -416,10 +498,24 @@ async fn exchange(
             n
         }
         Work::Learn { timeout_ms } => return learn_reply(socket, timeout_ms, response).await,
-        Work::Events => return events(socket, response).await,
+        Work::Events => match learn::subscribe() {
+            Some(subscription) => return events(socket, subscription, response).await,
+            None => {
+                let Served::Reply(n) = api::reply_events_full(response) else { return Ok(()) };
+                n
+            }
+        },
         Work::Nothing | Work::Larger => return Ok(()),
     };
-    write_all(socket, &response[..len]).await.map_err(ConnError::Tcp)
+    write_reply(socket, &response[..len]).await
+}
+
+/// Writes a whole reply, and counts it if it refuses the request.
+async fn write_reply(socket: &mut TcpSocket<'_>, reply: &[u8]) -> Result<(), ConnError> {
+    if http::is_error(reply) {
+        counters::REFUSED.add_one();
+    }
+    write_all(socket, reply).await.map_err(ConnError::Tcp)
 }
 
 /// Receives the rest of a request whose first bytes are `received` in the shared buffer.
@@ -450,7 +546,7 @@ async fn receive_request(
     worker: &mut Worker,
 ) -> Result<Work, ConnError> {
     loop {
-        match api::serve(&buffer[..*len], REQUEST_LIMITS, &worker.board.status().await, response) {
+        match api::serve(&buffer[..*len], REQUEST_LIMITS, response) {
             Served::NeedMore { size } if size > buffer.len() => return Ok(Work::Larger),
             Served::NeedMore { .. } => {}
             Served::Send { lane, body } => {
@@ -466,6 +562,7 @@ async fn receive_request(
             }
             Served::Learn { timeout_ms } => return Ok(Work::Learn { timeout_ms }),
             Served::Events => return Ok(Work::Events),
+            Served::Status => return Ok(worker.board.reply_status(response).await.into()),
             Served::Reply(n) => return Ok(Work::Reply(n)),
             Served::Abort => return Ok(Work::Nothing),
         }
@@ -510,11 +607,7 @@ async fn learn_reply(socket: &mut TcpSocket<'_>, timeout_ms: u32, response: &mut
 }
 
 /// Serves `GET /events`: sends every key press from now on, until the client leaves.
-async fn events(socket: &mut TcpSocket<'_>, response: &mut [u8]) -> Result<(), ConnError> {
-    let Some(_subscription) = learn::subscribe() else {
-        let Served::Reply(n) = api::reply_events_full(response) else { return Ok(()) };
-        return write_all(socket, &response[..n]).await.map_err(ConnError::Tcp);
-    };
+async fn events(socket: &mut TcpSocket<'_>, _subscription: Subscription, response: &mut [u8]) -> Result<(), ConnError> {
     let mut seen = learn::latest().await;
     let Ok(head) = api::events_head(response) else { return Ok(()) };
     write_all(socket, &response[..head]).await.map_err(ConnError::Tcp)?;
@@ -592,19 +685,19 @@ async fn write(socket: &mut TcpSocket<'_>, mut bytes: &[u8]) -> Result<(), tcp::
 #[derive(Debug)]
 enum ConnError {
     Tcp(tcp::Error),
-    /// The client sent nothing for `HTTP_TIMEOUT`.
+    /// The client sent nothing for `REQUEST_TIMEOUT`, or a large request too slowly.
     Idle,
     /// A newer key press replaced the capture being sent.
     Superseded,
 }
 
-/// Reads what the client sent, giving up after `HTTP_TIMEOUT` of silence.
+/// Reads what the client sent, giving up after `REQUEST_TIMEOUT` of silence.
 async fn read(socket: &mut TcpSocket<'_>, buf: &mut [u8]) -> Result<usize, ConnError> {
-    with_timeout(HTTP_TIMEOUT, socket.read(buf)).await.map_err(|_| ConnError::Idle)?.map_err(ConnError::Tcp)
+    with_timeout(REQUEST_TIMEOUT, socket.read(buf)).await.map_err(|_| ConnError::Idle)?.map_err(ConnError::Tcp)
 }
 
 /// Closes gracefully: send FIN, let the client read the reply and close its side, then free the
-/// socket. Bounded by `HTTP_TIMEOUT` while reading and by the socket timeout while sending.
+/// socket. Bounded by `REQUEST_TIMEOUT` while reading and by the socket timeout while sending.
 async fn hang_up(socket: &mut TcpSocket<'_>) {
     socket.close();
     let mut sink = [0u8; 64];
@@ -614,12 +707,18 @@ async fn hang_up(socket: &mut TcpSocket<'_>) {
 }
 
 #[embassy_executor::task]
-async fn console(uart: Uart<'static, Async>, mut client: Client) -> ! {
-    converse(uart, &mut client).await
+async fn console(uart: Uart<'static, Async>, client: Client, store: Store) -> ! {
+    converse(uart, Console { client, store }).await
+}
+
+/// What the commands work with.
+struct Console {
+    client: Client,
+    store: Store,
 }
 
 /// Reads lines from the terminal and runs them, forever.
-async fn converse(mut uart: Uart<'static, Async>, client: &mut Client) -> ! {
+async fn converse(mut uart: Uart<'static, Async>, mut console: Console) -> ! {
     greet();
     let mut editor = LineEditor::default();
     let mut bytes = [0u8; 16];
@@ -634,7 +733,7 @@ async fn converse(mut uart: Uart<'static, Async>, client: &mut Client) -> ! {
         };
         for &byte in &bytes[..n] {
             if let Some(line) = echo(editor.feed(byte)) {
-                run(&line, client).await;
+                run(&line, &mut console).await;
             }
         }
     }
@@ -643,7 +742,7 @@ async fn converse(mut uart: Uart<'static, Async>, client: &mut Client) -> ! {
 // As for the HTTP workers, the printing is kept out of the async functions.
 fn greet() {
     println!(
-        "Type a channel 0-{} to select it, {SEND_USAGE}, learn, or {LOOPBACK_USAGE}, and press Enter.",
+        "Type a channel 0-{} to select it, {SEND_USAGE}, learn, {LOOPBACK_USAGE}, net, or reboot, and press Enter.",
         Channel::COUNT - 1
     );
     log_selected(Channel::FIRST);
@@ -665,7 +764,8 @@ fn echo(edit: Edit) -> Option<Line> {
 }
 
 /// Runs a console command; a send is queued behind the HTTP requests for its channel.
-async fn run(line: &str, client: &mut Client) {
+async fn run(line: &str, console: &mut Console) {
+    let Console { client, store } = console;
     match parse_command(line) {
         Ok(Command::Select(ch)) => {
             arbiter::select(ch);
@@ -684,8 +784,27 @@ async fn run(line: &str, client: &mut Client) {
             }
         }
         Ok(Command::Loopback(lane)) => loop_back(client, lane).await,
+        Ok(Command::ShowNet) => print_settings(store.saved()),
+        Ok(Command::SetNet(change)) => save_settings(store, change),
+        Ok(Command::Reboot) => reset::restart(Cause::Reboot),
         Err(e) => log_command_error(line, e),
     }
+}
+
+fn print_settings(settings: &Settings) {
+    println!("{settings}");
+}
+
+fn save_settings(store: &mut Store, change: NetChange) {
+    let settings = change.apply(store.saved().clone());
+    match store.save(settings) {
+        Ok(()) => println!("saved, for the next boot (type reboot): {}", store.saved()),
+        Err(e) => log_not_saved(&e),
+    }
+}
+
+fn log_not_saved(e: &StoreError) {
+    error!("network settings not saved: {e:?}");
 }
 
 /// Sends one key and waits for its end.

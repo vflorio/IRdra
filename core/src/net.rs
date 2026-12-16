@@ -2,6 +2,7 @@
 
 use core::fmt::{self, Write};
 use core::net::Ipv4Addr;
+use core::str::FromStr;
 
 /// An Ethernet MAC address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +56,42 @@ impl Hostname {
     }
 }
 
+/// Why a name cannot be a hostname.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostnameError {
+    /// Empty, or over [`HOSTNAME_MAX`].
+    Length,
+    /// Something else than letters, digits and inner hyphens.
+    Character,
+}
+
+impl fmt::Display for HostnameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Length => write!(f, "a hostname has 1 to {HOSTNAME_MAX} characters"),
+            Self::Character => f.write_str("a hostname has only letters, digits, and hyphens between them"),
+        }
+    }
+}
+
+impl FromStr for Hostname {
+    type Err = HostnameError;
+
+    /// A single DNS label, kept in lowercase.
+    fn from_str(name: &str) -> Result<Self, HostnameError> {
+        let mut kept = heapless::String::try_from(name).map_err(|_| HostnameError::Length)?;
+        if kept.is_empty() {
+            return Err(HostnameError::Length);
+        }
+        let valid = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if !valid || name.starts_with('-') || name.ends_with('-') {
+            return Err(HostnameError::Character);
+        }
+        kept.make_ascii_lowercase();
+        Ok(Self(kept))
+    }
+}
+
 impl fmt::Display for Hostname {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -73,6 +110,11 @@ impl Identity {
     pub fn from_base_mac(base: [u8; 6]) -> Self {
         let mac = MacAddress::ethernet_from_base(base);
         Self { mac, hostname: Hostname::for_board(mac) }
+    }
+
+    /// The same board under another name, if it was given one.
+    pub fn named(self, hostname: Option<Hostname>) -> Self {
+        Self { hostname: hostname.unwrap_or(self.hostname), ..self }
     }
 }
 
@@ -131,7 +173,7 @@ pub fn link_change(previous: LinkStatus, current: LinkStatus) -> Option<LinkStat
     (previous != current).then_some(current)
 }
 
-/// The IPv4 configuration obtained from DHCP.
+/// An IPv4 configuration, obtained from DHCP or set by hand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ipv4Config {
     pub address: Ipv4Addr,
@@ -175,6 +217,25 @@ mod tests {
     fn hostname_from_last_three_bytes() {
         let id = Identity::from_base_mac(BASE);
         assert_eq!(id.hostname.as_str(), "irdra-123459");
+    }
+
+    #[test]
+    fn hostnames_are_single_labels() {
+        let name = |s: &str| s.parse::<Hostname>().map(|h| h.to_string());
+        assert_eq!(name("Rack-2"), Ok("rack-2".to_owned()));
+        assert_eq!(name(&"a".repeat(32)), Ok("a".repeat(32)));
+        assert_eq!(name(&"a".repeat(33)), Err(HostnameError::Length));
+        assert_eq!(name(""), Err(HostnameError::Length));
+        for bad in ["-a", "a-", "a.b", "a_b", "a b", "è"] {
+            assert_eq!(name(bad), Err(HostnameError::Character), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_given_hostname_replaces_the_derived_one() {
+        let named = Identity::from_base_mac(BASE).named(Some("rack-2".parse().unwrap()));
+        assert_eq!(named.hostname.as_str(), "rack-2");
+        assert_eq!(Identity::from_base_mac(BASE).named(None), Identity::from_base_mac(BASE));
     }
 
     #[test]

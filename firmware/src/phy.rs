@@ -25,8 +25,14 @@ use esp_hal::gpio::Output;
 use irdra_core::net::{Duplex, LinkStatus, Speed, link_change};
 use log::{info, warn};
 
+use crate::counters::LINK_DROPS;
+use crate::watchdog::{self, Task};
+
 /// How often the link is read from the PHY: a cable unplug is noticed within this time.
 pub const LINK_POLL_PERIOD: Duration = Duration::from_millis(250);
+
+/// How late the network stack may be for its next reading before it is taken for stuck.
+const POLL_ALLOWANCE: Duration = Duration::from_secs(5);
 
 /// The link as last read from the PHY, for `/status`.
 static LINK: Mutex<CriticalSectionRawMutex, Cell<LinkStatus>> = Mutex::new(Cell::new(LinkStatus::Down));
@@ -56,7 +62,10 @@ impl BoardPhy {
         self.last = state;
         let current = to_domain(state);
         match LINK.lock(|link| link_change(link.replace(current), current)) {
-            Some(LinkStatus::Down) => warn!("link down"),
+            Some(LinkStatus::Down) => {
+                LINK_DROPS.add_one();
+                warn!("link down");
+            }
             Some(up) => info!("link {up}"),
             None => {}
         }
@@ -75,6 +84,7 @@ impl Phy for BoardPhy {
 
     fn poll_link<M: MdioBus>(&mut self, mdio: &mut M, cx: Option<&mut Context<'_>>) -> LinkState {
         let now = Instant::now();
+        watchdog::check_in(Task::Network, POLL_ALLOWANCE);
         if now >= self.next_poll {
             self.next_poll = now + LINK_POLL_PERIOD;
             // No context: the generic driver would wake the caller immediately.

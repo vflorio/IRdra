@@ -292,6 +292,11 @@ pub fn render_head(
     Ok(w.len())
 }
 
+/// Whether `response`, as rendered here, has an error status.
+pub fn is_error(response: &[u8]) -> bool {
+    response.get("HTTP/1.1 ".len()).is_some_and(|&class| class >= b'4')
+}
+
 /// Writes the head of a stream of server-sent events, which has no length: it lasts until either
 /// side closes the connection. Returns the number of bytes written.
 pub fn render_event_stream_head(out: &mut [u8]) -> Result<usize, HttpError> {
@@ -321,6 +326,16 @@ mod tests {
             Ok(Parsed::Complete(req)) => req,
             other => panic!("expected a complete request, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn errors_are_told_from_the_rendered_response() {
+        let mut out = [0u8; 256];
+        for (status, error) in [(Status::Ok, false), (Status::BadRequest, true), (Status::ServiceUnavailable, true)] {
+            let n = render(&Response { status, allow: None, body: b"{}" }, &mut out).unwrap();
+            assert_eq!(is_error(&out[..n]), error, "{status:?}");
+        }
+        assert!(!is_error(b""));
     }
 
     #[test]
