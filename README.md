@@ -22,6 +22,21 @@ It also learns: point a remote at the receivers, press a key, and the board repo
 - **No LED lights up at boot.** Before the firmware drives GPIO4, R0 (10 kΩ) holds SIG low, whatever channel the floating or pulled-up select lines happen to pick; the ULN2803A inputs of the unselected channels float and stay off.
 - **Bare metal, no heap.** Rust on esp-hal with the embassy async executor. Every buffer has a fixed size, so the limits below are hard limits and requests over them are refused up front, never half-executed.
 
+### Boards
+
+One firmware, built for either of two boards. What follows describes the full one; the mini differs only in this table.
+
+| | full | mini |
+| --- | --- | --- |
+| Module | ESP32-POE-ISO | ESP32 DevKit V1, 30 pins |
+| Channels | 16, through a CD74HC4067 and two ULN2803A | 8, each on its own GPIO, through one ULN2803A |
+| Transmitter pin | GPIO4 (SIG) | CH0–CH7 on GPIO 23, 22, 21, 19, 18, 17, 16, 4 |
+| Receivers | TSOP38238 and TSMP98000 | none: `/learn` and `/events` answer `404` |
+| Network | Ethernet | none yet, console only: Wi-Fi is [phase 9](ROADMAP.md#phase-9--wi-fi) |
+| Build | default | `--features mini` |
+
+Codes learned on the full board work on the mini as they are.
+
 ### Hardware resources
 
 | Resource | Use |
@@ -49,6 +64,7 @@ core/       irdra-core: no_std, no hardware, tested on the host with `cargo test
   settings    the network settings: which make sense, and how they are stored in flash
   mdns        the answers to mDNS queries: the board's name, its address, its service
   watch       which tasks are alive, and which is late
+  board       the board built for: its name, its channels, whether it has receivers
   status      what /status reports: counters, the cause of the last reset
   http        HTTP/1.1 request parsing and response rendering
   console     line editing and command parsing for the bench console
@@ -66,11 +82,13 @@ core/       irdra-core: no_std, no hardware, tested on the host with `cargo test
   api         routes, JSON request and response types (serde-json-core), `serve`: request bytes → reply
 firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol knowledge
   arbiter     the task that owns the transmitter: queued jobs in, outcomes back to who waits
-  mux         CD74HC4067 select lines
+  mux         CD74HC4067 select lines (full board)
+  direct      one GPIO per channel, through the GPIO matrix (mini)
   tx          RMT transmitter: frames out, carrier, timing between frames
   rx          RMT receiver + PCNT: frames in, carrier count
   phy         LAN8710A power sequencing and paced link polling
   net         the Ethernet driver as the network stack sees it
+  offline     a link that never comes up, in place of the mini's Wi-Fi
   mdns        the mDNS responder: queries in, answers out
   settings    the network settings in flash
   watchdog    reboots the board when a task or the whole firmware hangs
@@ -191,7 +209,7 @@ JSON over HTTP/1.1, no authentication: the board belongs on a trusted network.
 | `POST /channels/{n}/cancel` | drop the lane's queued jobs and stop the running one after its current key |
 | `POST /learn?timeoutMs=10000` | reply with the next key press seen by the receivers |
 | `GET /events` | server-sent events: one `capture` event per key press, for learning sessions |
-| `GET /status` | firmware version, uptime, cause of the last reset, link, jobs on each channel, counters |
+| `GET /status` | board, firmware version, uptime, cause of the last reset, link, jobs on each channel, counters |
 
 A send request:
 
@@ -280,7 +298,7 @@ Requests for different channels share the transmitter key by key. A client that 
 
 ```sh
 curl http://<board address>/status
-# {"version":"0.1.0+b64f177","uptimeMs":12345,"lastReset":"powerOn",
+# {"board":"full","version":"0.1.0+b64f177","uptimeMs":12345,"lastReset":"powerOn",
 #  "hostname":"irdra-123459","mac":"24:0a:c4:12:34:59",
 #  "link":{"up":true,"speedMbps":100,"duplex":"full"},
 #  "ipv4":{"address":"192.168.1.50","prefixLen":24,"gateway":"192.168.1.1"},
@@ -292,6 +310,7 @@ curl -X POST http://<board address>/channels/0/send -d '{"id":"power","keys":[{"
 
 curl -N http://<board address>/events   # one event per key press, Ctrl+C to quit
 ```
+curl /status
 
 The version is that of the crate and the commit it was built from, with `-dirty` if files had been changed since.
 
@@ -303,7 +322,7 @@ avahi-browse -rt _irdra._tcp           # Linux
 dns-sd -B _irdra._tcp                  # macOS
 ```
 
-On the serial console, a number from 0 to 15 selects that channel on the mux (S0–S3, with SIG low) until the next key is sent, `send <channel> <code> [holdMs]` transmits one key, `learn` prints the next key press in full, `loopback <channel>` runs the [loopback check](#loopback-check), `net` shows and changes the [network settings](#network-settings), and `reboot` restarts the board.
+On the serial console, a number from 0 to 15 (0 to 7 on the mini) selects that channel on the mux (S0–S3, with SIG low) until the next key is sent, `send <channel> <code> [holdMs]` transmits one key, `learn` prints the next key press in full, `loopback <channel>` runs the [loopback check](#loopback-check), `net` shows and changes the [network settings](#network-settings), and `reboot` restarts the board.
 Every key press the receivers see is also logged on the console in one line, with its decoded code and carrier.
 
 ### Setup
@@ -325,6 +344,7 @@ Connect the board over USB, then from `firmware/`:
 ```sh
 ./flash.sh                  # build in release mode and flash
 ./flash.sh -m               # flash, then open the serial monitor
+./flash.sh -B mini          # build for the mini instead of the full board
 ./flash.sh -p /dev/ttyUSB0  # pick the port explicitly
 ```
 
@@ -333,7 +353,7 @@ The script sources `~/export-esp.sh` on its own.
 ### Check
 
 ```sh
-./check.sh   # from the repository root: fmt, clippy and tests of core/, tests of tools/, build and clippy of firmware/
+./check.sh   # from the repository root: fmt, clippy and tests of core/, tests of tools/, build and clippy of firmware/, for both boards
 ```
 
 ### Console

@@ -7,6 +7,7 @@ use core::fmt::{Display, Write};
 
 use serde::Serialize;
 
+use crate::board;
 use crate::capture::{CapturedFrame, RepeatKind, Report};
 use crate::channel::Channel;
 use crate::http::{self, HttpError, Limits, Method, Parsed, Request, Response, Status};
@@ -45,8 +46,8 @@ pub fn route(request: &Request<'_>) -> Result<Route, HttpError> {
     };
     match request.path {
         "/status" => get(Route::Status),
-        "/events" => get(Route::Events),
-        "/learn" => post(Route::Learn { timeout_ms: learn_timeout(request.query)? }),
+        "/events" if board::RECEIVERS => get(Route::Events),
+        "/learn" if board::RECEIVERS => post(Route::Learn { timeout_ms: learn_timeout(request.query)? }),
         path => match channel_action(path).ok_or(HttpError::NotFound)? {
             (lane, "send") => post(Route::Send(lane)),
             (lane, "cancel") => post(Route::Cancel(lane)),
@@ -338,6 +339,7 @@ fn text<const N: usize>(value: impl Display) -> Text<N> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StatusBody<'a> {
+    board: &'static str,
     version: &'a str,
     uptime_ms: u64,
     last_reset: &'static str,
@@ -385,6 +387,7 @@ struct Ipv4Body {
 impl<'a> From<&BoardStatus<'a>> for StatusBody<'a> {
     fn from(board: &BoardStatus<'a>) -> Self {
         Self {
+            board: board::NAME,
             version: board.version,
             uptime_ms: board.uptime_ms,
             last_reset: board.last_reset.name(),
@@ -474,15 +477,15 @@ mod tests {
     fn status() {
         let id = identity();
         let (head, body) = exchange(b"GET /status HTTP/1.1\r\nHost: x\r\n\r\n", &board(&id));
+        let others = ",0".repeat(LANES - 4);
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
         assert_eq!(
             body,
-            r#"{"version":"0.1.0","uptimeMs":12345,"lastReset":"powerOn","#.to_owned()
+            format!(r#"{{"board":"{}","version":"0.1.0","uptimeMs":12345,"lastReset":"powerOn","#, board::NAME)
                 + r#""hostname":"irdra-123459","mac":"24:0a:c4:12:34:59","#
                 + r#""link":{"up":true,"speedMbps":100,"duplex":"full"},"#
                 + r#""ipv4":{"address":"192.168.1.50","prefixLen":24,"gateway":"192.168.1.1"},"#
-                + r#""queued":[0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0],"#
-                + r#""counters":{"framesSent":[0,0,0,42,0,0,0,0,0,0,0,0,0,0,0,0],"#
+                + &format!(r#""queued":[0,0,0,1{others}],"counters":{{"framesSent":[0,0,0,42{others}],"#)
                 + r#""captures":5,"undecoded":1,"refused":2,"linkDrops":0}}"#
         );
     }
@@ -577,8 +580,10 @@ mod tests {
     #[test]
     fn channel_routes_become_actions() {
         let mut out = [0u8; 1024];
-        let request = b"POST /channels/15/send HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
-        assert_eq!(served(request, &mut out), Served::Send { lane: Channel::try_from(15).unwrap(), body: b"{}" });
+        let last = Channel::COUNT - 1;
+        let request = format!("POST /channels/{last}/send HTTP/1.1\r\nContent-Length: 2\r\n\r\n{{}}");
+        let lane = Channel::try_from(last).unwrap();
+        assert_eq!(served(request.as_bytes(), &mut out), Served::Send { lane, body: b"{}" });
         let request = b"POST /channels/0/cancel HTTP/1.1\r\n\r\n";
         assert_eq!(served(request, &mut out), Served::Cancel { lane: Channel::FIRST });
     }
@@ -618,6 +623,17 @@ mod tests {
         assert!(reply.ends_with(r#"{"ok":true,"cancelled":2}"#), "{reply}");
     }
 
+    #[cfg(feature = "mini")]
+    #[test]
+    fn nothing_to_learn_with_on_the_mini() {
+        let mut out = [0u8; 1024];
+        for request in ["POST /learn", "GET /events", "POST /channels/8/send"] {
+            let reply = reply_text(served(format!("{request} HTTP/1.1\r\n\r\n").as_bytes(), &mut out), &out);
+            assert!(reply.starts_with("HTTP/1.1 404 "), "{request}: {reply}");
+        }
+    }
+
+    #[cfg(not(feature = "mini"))]
     #[test]
     fn learn_takes_a_timeout() {
         let mut out = [0u8; 1024];
@@ -647,6 +663,7 @@ mod tests {
         assert!(reply.ends_with(r#"{"ok":false,"error":"no key press within 500 ms"}"#), "{reply}");
     }
 
+    #[cfg(not(feature = "mini"))]
     #[test]
     fn events_stream() {
         let mut out = [0u8; 1024];

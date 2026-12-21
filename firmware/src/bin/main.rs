@@ -1,5 +1,7 @@
-//! IRdra firmware: Ethernet with DHCP, the HTTP API, the IR transmitter and the serial bench
-//! console.
+//! IRdra firmware: the network, the HTTP API, the IR transmitter and the serial bench console.
+//!
+//! It is built for the full board, or for the mini with the feature `mini`: see `irdra_core::board`.
+//! What differs here is the wiring, in [`boot`]; the mini also has no `receiver` and no `learner`.
 //!
 //! Every decision is made in `irdra-core`; the tasks here only move bytes:
 //!
@@ -8,7 +10,7 @@
 //! - `receiver`: the RMT's bursts from the TSOP and the PCNT's carrier pulses, to the learner;
 //! - `learner`: bursts into key presses, each decoded, logged and kept for `/learn` and
 //!   `/events`;
-//! - `net_runner`: the embassy-net stack over the EMAC;
+//! - `net_runner`: the embassy-net stack over the board's driver;
 //! - `net_watch`: logs the board's address as it comes and goes;
 //! - `mdns_responder`: the board's name and service, for hosts that look for it;
 //! - `http_worker`, [`HTTP_WORKERS`] of them: one TCP socket each, request bytes into
@@ -39,13 +41,18 @@ use esp_backtrace as _;
 use esp_hal::Async;
 use esp_hal::clock::CpuClock;
 use esp_hal::efuse;
+#[cfg(not(feature = "mini"))]
 use esp_hal::ethernet::clock::ApllClock;
+#[cfg(not(feature = "mini"))]
 use esp_hal::ethernet::{Ethernet, EthernetDmaStorage, RmiiPinBundle};
 use esp_hal::gpio::{Level, Output, OutputConfig};
 use esp_hal::interrupt::Priority;
+#[cfg(not(feature = "mini"))]
 use esp_hal::pcnt::Pcnt;
 use esp_hal::peripherals::Peripherals;
-use esp_hal::rmt::{PulseCode, Rmt};
+#[cfg(not(feature = "mini"))]
+use esp_hal::rmt::PulseCode;
+use esp_hal::rmt::Rmt;
 use esp_hal::rng::Rng;
 use esp_hal::rtc_cntl::{Rtc, Rwdt};
 use esp_hal::time::Rate;
@@ -55,17 +62,24 @@ use esp_println::{print, println};
 use esp_rtos::embassy::InterruptExecutor;
 use irdra::arbiter::{self, Client};
 use irdra::learn::{self, LEARNED, Subscription};
+#[cfg(not(feature = "mini"))]
 use irdra::net::BoardEthernet;
-use irdra::phy::{self, BoardPhy};
+#[cfg(feature = "mini")]
+use irdra::offline::{Offline, link_status};
+#[cfg(not(feature = "mini"))]
+use irdra::phy::{BoardPhy, link_status};
 use irdra::reset::{self, Cause};
+#[cfg(not(feature = "mini"))]
 use irdra::rx::{self, Receiver};
 use irdra::settings::{Store, StoreError};
 use irdra::tx::{Transmitter, TxMemory};
-use irdra::{Mux, counters, mdns, watchdog};
+use irdra::{Outputs, counters, mdns, watchdog};
 use irdra_core::api::{self, Served};
+use irdra_core::board;
+#[cfg(not(feature = "mini"))]
 use irdra_core::capture::Grouper;
 use irdra_core::console::{
-    Command, CommandError, Edit, LOOPBACK_USAGE, Line, LineEditor, NetChange, SEND_USAGE, parse_command,
+    Command, CommandError, Edit, Line, LineEditor, NetChange, RECEIVER_COMMANDS, SEND_USAGE, parse_command,
 };
 use irdra_core::history::History;
 use irdra_core::http::{self, HttpError, Limits};
@@ -118,17 +132,24 @@ const RESPONSE_MAX: usize = 1024;
 /// Sockets in the stack: one per HTTP worker, plus DHCP and mDNS.
 const SOCKETS: usize = HTTP_WORKERS + 2;
 
-type Eth = BoardEthernet<Ethernet<'static, Async, BoardPhy>>;
+#[cfg(not(feature = "mini"))]
+type NetDriver = BoardEthernet<Ethernet<'static, Async, BoardPhy>>;
+#[cfg(feature = "mini")]
+type NetDriver = Offline;
 type Stack = embassy_net::Stack<'static>;
 
 static IDENTITY: StaticCell<Identity> = StaticCell::new();
 /// Frames the EMAC can receive before the network stack takes them. Those that find no room are
 /// lost, and a lost SYN costs its client a second: 20 clients that connect at once send as many in
 /// a row, and on the board 8 buffers lost one SYN in four from 8 clients, 24 hardly any from 20.
+#[cfg(not(feature = "mini"))]
 const ETHERNET_RX_FRAMES: usize = 24;
+#[cfg(not(feature = "mini"))]
 const ETHERNET_TX_FRAMES: usize = 4;
+#[cfg(not(feature = "mini"))]
 type DmaStorage = EthernetDmaStorage<ETHERNET_RX_FRAMES, ETHERNET_TX_FRAMES>;
 /// DMA descriptors and buffers (about 43 KiB), built in place rather than on the stack.
+#[cfg(not(feature = "mini"))]
 static DMA_STORAGE: ConstStaticCell<DmaStorage> = ConstStaticCell::new(DmaStorage::new());
 static MDNS_BUFFERS: ConstStaticCell<mdns::Buffers> = ConstStaticCell::new(mdns::Buffers::new());
 static NET_RESOURCES: NetResources = NetResources(ConstStaticCell::new(StackResources::new()));
@@ -186,8 +207,10 @@ static IR_EXECUTOR: StaticCell<InterruptExecutor<1>> = StaticCell::new();
 /// The transmitter's signal and RMT entries (about 3 KiB).
 static TX_MEMORY: ConstStaticCell<TxMemory> = ConstStaticCell::new(TxMemory::new());
 /// The receiver's RMT entries (1 KiB), and the learner's grouper (two presses, about 4 KiB).
+#[cfg(not(feature = "mini"))]
 static RX_PULSES: ConstStaticCell<[PulseCode; rx::PULSES_MAX]> =
     ConstStaticCell::new([PulseCode::end_marker(); rx::PULSES_MAX]);
+#[cfg(not(feature = "mini"))]
 static GROUPER: ConstStaticCell<Grouper> = ConstStaticCell::new(Grouper::new());
 
 /// How long the console's `learn` waits for a key press.
@@ -222,17 +245,33 @@ fn boot(spawner: Spawner, p: Peripherals) {
     log_banner(identity, last_reset);
 
     let out = OutputConfig::default();
-    let mux = Mux::new(
+    #[cfg(not(feature = "mini"))]
+    let outputs = Outputs::new(
         Output::new(p.GPIO33, Level::Low, out), // S0
         Output::new(p.GPIO32, Level::Low, out), // S1
         Output::new(p.GPIO16, Level::Low, out), // S2
         Output::new(p.GPIO13, Level::Low, out), // S3
     );
-    // SIG (GPIO4) is driven by RMT channel 0, low when idle; R0 pulls it low until then. The RMT
-    // on the ESP32 runs from its 80 MHz source clock, divided per channel.
+    #[cfg(feature = "mini")]
+    let outputs = Outputs::new([
+        Output::new(p.GPIO23, Level::Low, out), // CH0
+        Output::new(p.GPIO22, Level::Low, out),
+        Output::new(p.GPIO21, Level::Low, out),
+        Output::new(p.GPIO19, Level::Low, out),
+        Output::new(p.GPIO18, Level::Low, out),
+        Output::new(p.GPIO17, Level::Low, out),
+        Output::new(p.GPIO16, Level::Low, out),
+        Output::new(p.GPIO4, Level::Low, out), // CH7
+    ]);
+    // The RMT on the ESP32 runs from its 80 MHz source clock, divided per channel.
     let rmt = Rmt::new(p.RMT, Rate::from_mhz(80)).expect("RMT clock").into_async();
     let source_hz = rmt.frequency().as_hz();
-    let tx = Transmitter::new(rmt.channel0, p.GPIO4, mux, source_hz, TX_MEMORY.take()).expect("RMT channel 0");
+    // SIG (GPIO4) is low when idle; R0 pulls it low until then. On the mini the outputs have the pins.
+    #[cfg(not(feature = "mini"))]
+    let wire = |rmt: irdra::tx::RmtChannel| rmt.with_pin(p.GPIO4);
+    #[cfg(feature = "mini")]
+    let wire = core::convert::identity;
+    let tx = Transmitter::new(rmt.channel0, wire, outputs, source_hz, TX_MEMORY.take()).expect("RMT channel 0");
     let ir_spawner = IR_EXECUTOR.init(InterruptExecutor::new(p.FROM_CPU_INTR1)).start(Priority::Priority1);
     ir_spawner.spawn(arbitrate(tx).expect("arbiter task"));
     ir_spawner.spawn(watch(rwdt).expect("watchdog task"));
@@ -240,40 +279,48 @@ fn boot(spawner: Spawner, p: Peripherals) {
     let [console_client, http_clients @ ..] = arbiter::clients();
     spawner.spawn(console(uart.into_async(), console_client, store).expect("console task"));
 
-    // The TSOP's envelope (GPIO5) on RMT channel 4, whose 4 memory blocks follow the transmitter's;
-    // the TSMP98000's carrier pulses (GPIO14) on PCNT unit 0.
-    let pcnt = Pcnt::new(p.PCNT);
-    let receiver =
-        Receiver::new(rmt.channel4, p.GPIO5, pcnt.unit0, p.GPIO14, source_hz, RX_PULSES.take()).expect("RMT channel 4");
-    rx::init_buffers();
-    ir_spawner.spawn(receive(receiver).expect("receiver task"));
-    spawner.spawn(learner(GROUPER.take()).expect("learner task"));
+    #[cfg(not(feature = "mini"))]
+    {
+        // The TSOP's envelope (GPIO5) on RMT channel 4, whose 4 memory blocks follow the transmitter's;
+        // the TSMP98000's carrier pulses (GPIO14) on PCNT unit 0.
+        let pcnt = Pcnt::new(p.PCNT);
+        let receiver = Receiver::new(rmt.channel4, p.GPIO5, pcnt.unit0, p.GPIO14, source_hz, RX_PULSES.take())
+            .expect("RMT channel 4");
+        rx::init_buffers();
+        ir_spawner.spawn(receive(receiver).expect("receiver task"));
+        spawner.spawn(learner(GROUPER.take()).expect("learner task"));
+    }
 
-    let phy = BoardPhy::new(Output::new(p.GPIO12, Level::Low, out));
-    let pins = RmiiPinBundle {
-        clock: ApllClock::new(p.GPIO17),
-        rxd0: p.GPIO25,
-        rxd1: p.GPIO26,
-        rx_dv: p.GPIO27,
-        txd0: p.GPIO19,
-        txd1: p.GPIO22,
-        tx_en: p.GPIO21,
-        mdc: p.GPIO23,
-        mdio: p.GPIO18,
-    };
-    match Ethernet::new(p.ETH, DMA_STORAGE.take(), identity.mac.octets(), phy, pins) {
-        Ok(eth) => {
-            let eth = BoardEthernet::new(eth.into_async());
-            let about = About { identity, last_reset };
-            start_network(spawner, eth, about, settings.addressing, http_clients);
+    let about = About { identity, last_reset };
+    #[cfg(feature = "mini")]
+    start_network(spawner, Offline::new(identity.mac.octets()), about, settings.addressing, http_clients);
+    #[cfg(not(feature = "mini"))]
+    {
+        let phy = BoardPhy::new(Output::new(p.GPIO12, Level::Low, out));
+        let pins = RmiiPinBundle {
+            clock: ApllClock::new(p.GPIO17),
+            rxd0: p.GPIO25,
+            rxd1: p.GPIO26,
+            rx_dv: p.GPIO27,
+            txd0: p.GPIO19,
+            txd1: p.GPIO22,
+            tx_en: p.GPIO21,
+            mdc: p.GPIO23,
+            mdio: p.GPIO18,
+        };
+        match Ethernet::new(p.ETH, DMA_STORAGE.take(), identity.mac.octets(), phy, pins) {
+            Ok(eth) => {
+                let eth = BoardEthernet::new(eth.into_async());
+                start_network(spawner, eth, about, settings.addressing, http_clients);
+            }
+            // The console still works without the network, for bench checks.
+            Err(e) => error!("Ethernet init failed, running without network: {e:?}"),
         }
-        // The console still works without the network, for bench checks.
-        Err(e) => error!("Ethernet init failed, running without network: {e:?}"),
     }
 }
 
 fn log_banner(identity: &Identity, last_reset: ResetReason) {
-    info!("IRdra {VERSION}, {} ({})", identity.hostname, identity.mac);
+    info!("IRdra {VERSION} ({}), {} ({})", board::NAME, identity.hostname, identity.mac);
     info!("last reset: {}", last_reset.name());
 }
 
@@ -284,11 +331,17 @@ fn base_mac() -> [u8; 6] {
     mac
 }
 
-fn start_network(spawner: Spawner, eth: Eth, about: About, addressing: Addressing, clients: [Client; HTTP_WORKERS]) {
+fn start_network(
+    spawner: Spawner,
+    driver: NetDriver,
+    about: About,
+    addressing: Addressing,
+    clients: [Client; HTTP_WORKERS],
+) {
     let rng = Rng::new();
     let seed = (u64::from(rng.random()) << 32) | u64::from(rng.random());
     let config = net_config(addressing, about.identity);
-    let (stack, runner) = embassy_net::new(eth, config, NET_RESOURCES.0.take(), seed);
+    let (stack, runner) = embassy_net::new(driver, config, NET_RESOURCES.0.take(), seed);
 
     spawner.spawn(net_runner(runner).expect("net runner task"));
     spawner.spawn(net_watch(stack).expect("net watch task"));
@@ -331,18 +384,20 @@ async fn pulse() -> ! {
     watchdog::pulse().await
 }
 
+#[cfg(not(feature = "mini"))]
 #[embassy_executor::task]
 async fn receive(mut receiver: Receiver) -> ! {
     receiver.run().await
 }
 
+#[cfg(not(feature = "mini"))]
 #[embassy_executor::task]
 async fn learner(grouper: &'static mut Grouper) -> ! {
     learn::run(grouper).await
 }
 
 #[embassy_executor::task]
-async fn net_runner(mut runner: Runner<'static, Eth>) -> ! {
+async fn net_runner(mut runner: Runner<'static, NetDriver>) -> ! {
     runner.run().await
 }
 
@@ -394,7 +449,7 @@ impl Board {
             uptime_ms: Instant::now().as_millis(),
             last_reset: self.about.last_reset,
             identity: self.about.identity,
-            link: phy::link_status(),
+            link: link_status(),
             ipv4: self.stack.config_v4().as_ref().map(ipv4_config),
             queued,
             counters: counters::read(),
@@ -742,7 +797,7 @@ async fn converse(mut uart: Uart<'static, Async>, mut console: Console) -> ! {
 // As for the HTTP workers, the printing is kept out of the async functions.
 fn greet() {
     println!(
-        "Type a channel 0-{} to select it, {SEND_USAGE}, learn, {LOOPBACK_USAGE}, net, or reboot, and press Enter.",
+        "Type a channel 0-{} to select it, {SEND_USAGE}, {RECEIVER_COMMANDS}net, or reboot, and press Enter.",
         Channel::COUNT - 1
     );
     log_selected(Channel::FIRST);

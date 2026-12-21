@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use crate::board;
 use crate::channel::{Channel, InvalidChannel};
 use crate::code::{Code, CodeError};
 use crate::key::HOLD_MAX_MS;
@@ -87,6 +88,8 @@ impl NetChange {
 
 pub const SEND_USAGE: &str = "send <channel> <code> [holdMs]";
 pub const LOOPBACK_USAGE: &str = "loopback <channel>";
+/// The commands that need the receivers, as listed among the others: nothing without them.
+pub const RECEIVER_COMMANDS: &str = if board::RECEIVERS { "learn, loopback <channel>, " } else { "" };
 pub const NET_USAGE: &str = "net [dhcp | static <address>/<prefix> [gateway] | hostname <name> | hostname default]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +100,8 @@ pub enum CommandError {
     SendUsage,
     /// `loopback` without its channel, or with more words.
     LoopbackUsage,
+    /// `learn` or `loopback` on a board without receivers.
+    NoReceivers,
     /// `net` followed by something else than a change.
     NetUsage,
     Address(AddressError),
@@ -112,13 +117,14 @@ impl fmt::Display for CommandError {
             Self::NotAChannelNumber => {
                 write!(
                     f,
-                    "expected a channel number 0-{}, {SEND_USAGE}, learn, {LOOPBACK_USAGE}, net, or reboot",
+                    "expected a channel number 0-{}, {SEND_USAGE}, {RECEIVER_COMMANDS}net, or reboot",
                     Channel::COUNT - 1
                 )
             }
             Self::Channel(e) => e.fmt(f),
             Self::SendUsage => write!(f, "usage: {SEND_USAGE}"),
             Self::LoopbackUsage => write!(f, "usage: {LOOPBACK_USAGE}"),
+            Self::NoReceivers => write!(f, "this board has no receivers"),
             Self::NetUsage => write!(f, "usage: {NET_USAGE}"),
             Self::Address(e) => e.fmt(f),
             Self::Hostname(e) => e.fmt(f),
@@ -137,6 +143,7 @@ pub fn parse_command(line: &str) -> Result<Command, CommandError> {
             Ok(Command::Send { lane: channel(lane)?, code: code.parse().map_err(CommandError::Code)?, hold_ms })
         }
         (Some("send"), ..) => Err(CommandError::SendUsage),
+        (Some("learn" | "loopback"), ..) if !board::RECEIVERS => Err(CommandError::NoReceivers),
         (Some("loopback"), Some(lane), None, ..) => channel(lane).map(Command::Loopback),
         (Some("loopback"), ..) => Err(CommandError::LoopbackUsage),
         (Some("learn"), None, ..) => Ok(Command::Learn),
@@ -218,6 +225,16 @@ mod tests {
         assert_eq!(parse_command("7 8"), Err(CommandError::NotAChannelNumber));
     }
 
+    #[cfg(feature = "mini")]
+    #[test]
+    fn no_receiver_commands_on_the_mini() {
+        for line in ["learn", "loopback 0", "loopback"] {
+            assert_eq!(parse_command(line), Err(CommandError::NoReceivers), "{line}");
+        }
+        assert!(!CommandError::NotAChannelNumber.to_string().contains("learn"));
+    }
+
+    #[cfg(not(feature = "mini"))]
     #[test]
     fn learn_command() {
         assert_eq!(parse_command(" learn "), Ok(Command::Learn));
@@ -255,6 +272,7 @@ mod tests {
         assert_eq!(parse_command("reboot now"), Err(CommandError::NotAChannelNumber));
     }
 
+    #[cfg(not(feature = "mini"))]
     #[test]
     fn loopback_command() {
         assert_eq!(parse_command("loopback 0"), Ok(Command::Loopback(Channel::FIRST)));

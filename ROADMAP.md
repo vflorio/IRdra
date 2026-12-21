@@ -245,14 +245,69 @@ Exit check:
 
 Status: done, checked on the board.
 
+## Phase 8 — Two boards, one firmware
+
+The mini is a second, smaller board: an ESP32 DevKit V1 (30 pins, WROOM-32) driving one ULN2803A with eight GPIOs, no mux, no receivers, no Ethernet.
+It runs the same firmware, built with the feature `mini`.
+
+- [x] `core/src/board.rs`: name, number of channels, receivers or not. Everything sized by the channels follows (`Channel::COUNT`, `LANES`); without receivers `/learn` and `/events` answer `404`, and `learn` and `loopback` are refused on the console.
+- [x] Outputs of the mini (`firmware/src/direct.rs`): the GPIO matrix moves the output of RMT channel 0 from pin to pin, while it is low; the other pins are held low. CH0–CH7 are GPIO 23, 22, 21, 19, 18, 17, 16, 4.
+- [x] A network driver whose link never comes up (`firmware/src/offline.rs`) stands in for Wi-Fi, so that the stack, the HTTP server and the console are the same code on both boards. Until phase 9 the mini is driven from the console only.
+- [x] `"board"` in `/status` and in the boot log; `./flash.sh -B mini`; `check.sh` tests, builds and lints both.
+- [ ] On the mini: the boot log says `(mini)`; `./console.sh -d 2 $(seq 0 7)` and a `send` on each channel light only that channel's LED; none lights at power-on or on reset.
+- [ ] Codes sent by the mini, seen by the receivers of a full board: `tools/loopback.py` takes the board that sends and the board that listens as two addresses. `tools/load.py` takes the number of channels from `/status`.
+
+RAM of the mini as built now: 92 KiB of statics and 100 KiB of stack in the main DRAM, against 163 and 29 on the full board. 13 KiB more are the learner's history, which it never uses: leave it out if they are needed.
+
+Exit check: every protocol sent on every channel of the mini decodes on the full board.
+Status: built, not yet run on a board.
+
+## Phase 9 — Wi-Fi
+
+For places without a free Ethernet port. The mini has nothing else; the full board is built for one or the other, and Ethernet stays as it is.
+
+The biggest unknown is RAM, so a spike comes first, on whichever board is at hand:
+
+- [ ] Spike: `esp-radio` as an embassy-net driver in place of `offline`, credentials from the build environment, `GET /status` answered. Measure the heap it takes at rest and under `tools/load.py`, and the stack left.
+  - `esp-radio` 1.0.0-beta.1 is the release for esp-hal 1.2, which the firmware uses. 1.0.0-rc.0 wants esp-hal 1.3 and Rust 1.100: move all the esp crates together, or not at all.
+  - It needs a heap (`esp-alloc`), the only one in the firmware: nothing else may allocate.
+  - Room for it on the full board: 43 KiB of Ethernet DMA go away, and `dram2` (96 KiB, all HTTP buffers now) is nearly freed by phase 10. If the spike does not fit before that, cut the HTTP workers for the time being.
+- [ ] Credentials in flash, next to the address: `net wifi <ssid> <password>` on the console. Neither `net` nor `/status` nor the log ever shows the password.
+  - A new version of the settings record; one of the old version is still read. Console lines grow past 64 characters, and names with spaces need quoting.
+- [ ] Reconnection: forever, with a growing pause up to some 10 s, without a reboot. Power saving off, or replies wait for the next beacon.
+- [ ] Link state in `/status` for Wi-Fi: up, network name, signal strength, drops. The network task checks in with the watchdog as it does now from the PHY.
+- [ ] A fixed address: `net static` works as on Ethernet. Clients use the address; the `.local` name stays, for finding a board.
+- [ ] IR timing with the radio busy: `tools/loopback.py` and `tools/load.py` while the board is flooded with requests. The start of a repeat must stay within the 0.26 ms measured in phase 6: the arbiter's interrupt has to keep its priority over the radio's tasks.
+
+Exit check: both boards answer over Wi-Fi, come back on their own after the access point restarts, and pass the timing checks under load.
+
+## Phase 10 — One connection per controller
+
+A program that drives the board all day should hold one connection, not open one per key: over Wi-Fi each costs a round trip and can fail on its own, and 22 HTTP workers take 96 KiB.
+
+- [ ] A TCP port of its own, one JSON object per line in both directions. The board listens; the controller connects.
+  - Board, on connection: `hello` with its name, version, channels, whether it has receivers, and a number drawn at boot.
+  - Controller: `send` (`id`, channel, and the body of a send request), `cancel`, `outcome` (`id`), `ping`.
+  - Board: `accepted` or `refused` at once, then `sent`, `cancelled` or `failed` with the times of today's reply; `capture` for every key press; `pong`.
+- [ ] Jobs of all channels in flight on the one connection: a ticket per job, not one per client as in `arbiter::Client`.
+- [ ] Never send a key twice. A connection that drops leaves the controller not knowing whether a key went out, and repeating a power key undoes it. The board remembers the outcome of the last jobs by `id`: a `send` with a known `id` returns its outcome and transmits nothing; `outcome` asks for it. After a reboot the number in `hello` changes, and the memory is empty.
+- [ ] Jobs already accepted go on when the connection drops.
+- [ ] One controller at a time: a new connection takes the place of the old one, which after a radio drop may look alive for long. Silence for more than two pings closes it.
+- [ ] HTTP stays for `/status`, for `curl` and for the tools, with 3 workers instead of 22.
+- [ ] `tools/`: a client of the protocol, and a check that cuts the connection at every point of a job and counts the frames on the receivers.
+- [ ] The parsing and the bookkeeping go in `core/`, tested on the host, as for HTTP.
+
+Exit check: 16 channels busy over one connection; with the connection cut at random for an hour, every key is sent exactly once or reported as not sent.
+
 ## Later
 
 - [ ] Fill the silence between the repeats of a held key with frames of other channels when they fit entirely in the gap.
-- [ ] Firmware update over Ethernet (OTA), with rollback to the previous image.
+- [ ] Firmware update over the network (OTA), with rollback to the previous image.
 - [ ] More protocols, as remotes that need them show up (`samsung36`, `sharp`, `denon`, `rc6` mode 6A, `mitsubishi`).
 - [ ] Per-channel carrier duty, if some receivers turn out to be picky.
 
 ## Open questions
 
+- Authentication: the API has none, on a trusted network. Is that still true on a shared Wi-Fi? A secret in `hello` would be enough to keep others from sending keys by mistake, not to stop an attacker who listens.
 - 56–58 kHz remotes: the TSOP38238 does not follow them even at 15 cm (phase 4), so their envelope has to be rebuilt from the TSMP98000 carrier pulses (merge pulses closer than two carrier periods), with a second RMT channel on GPIO14.
 - Long presses of `sony20`, `rca` and `rca38` overflow the RMT receiver (found in phase 5). Lowering the idle threshold is not enough for RCA: it must stay above the 9 ms NEC lead-in mark, while RCA's gap is 7.4 ms. Options: keep the entries recorded before the overflow instead of dropping them, or have the host ask for short presses.

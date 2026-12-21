@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod api;
+pub mod board;
 pub mod capture;
 pub mod channel;
 pub mod code;

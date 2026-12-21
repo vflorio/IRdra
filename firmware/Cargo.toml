@@ -12,6 +12,10 @@ path = "./src/bin/main.rs"
 name = "phy-probe"
 path = "./src/bin/phy_probe.rs"
 
+[features]
+# Builds for the mini instead of the full board: see README.md, Boards.
+mini = ["irdra-core/mini"]
+
 [dependencies]
 esp-hal                = { version = "~1.2.2", features = ["esp32", "log-04", "unstable"] }
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32", "log-04"] }

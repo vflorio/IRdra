@@ -4,6 +4,10 @@ name         = "irdra-core"
 rust-version = "1.95"
 version      = "0.1.0"
 
+[features]
+# The mini: 8 channels, no receivers (src/board.rs).
+mini = []
+
 [dependencies]
 heapless        = { version = "0.9", default-features = false, features = ["serde"] }
 serde           = { version = "1.0", default-features = false, features = ["derive"] }

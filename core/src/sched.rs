@@ -362,7 +362,7 @@ mod tests {
     #[test]
     fn a_lone_job_is_timed_exactly() {
         let mut sched = Scheduler::new();
-        sched.submit(Ticket(0), ch(9), keys(9, 3, 67_500, 40_500), 250_000, 1_000).unwrap();
+        sched.submit(Ticket(0), ch(6), keys(6, 3, 67_500, 40_500), 250_000, 1_000).unwrap();
         let (sent, finished, _) = run(&mut sched, 1_000);
         let starts: Vec<u64> = sent.iter().map(|s| s.start_us).collect();
         assert_eq!(starts, [1_000, 1_000 + 358_000, 1_000 + 2 * 358_000]);

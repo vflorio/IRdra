@@ -1,9 +1,10 @@
-//! The transmitter: RMT channel 0 driving SIG (GPIO4), and the mux that routes SIG to a channel.
+//! The transmitter: RMT channel 0 driving SIG, and the outputs that route SIG to a channel: the
+//! mux on the full board, the GPIO matrix on the mini.
 //!
 //! One frame is one RMT transmission: the frame's marks and spaces are copied into the channel's
 //! memory whole (4 blocks, 256 entries, room for the longest frame), the RMT plays them with the
 //! carrier generated in hardware, and the silence after the frame is waited out on an embassy
-//! timer. SIG idles low, so the mux is only switched while no LED can light.
+//! timer. SIG idles low, so the outputs are only switched while no LED can light.
 //!
 //! Only the arbiter task has it, and tells it which key to send: see [`crate::arbiter`].
 
@@ -14,14 +15,13 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::{Duration, Instant, Timer};
 use esp_hal::Async;
 use esp_hal::gpio::Level;
-use esp_hal::gpio::interconnect::PeripheralOutput;
 use esp_hal::rmt::{self, ConfigError, PulseCode, Tx, TxChannelConfig, TxChannelCreator};
 use irdra_core::Channel;
 use irdra_core::capture::{Press, Transmissions};
 use irdra_core::signal::{DUTY_DEFAULT_PERCENT, FRAME_MAX, Frame, FrameError, Signal, carrier_cycles};
 
 use crate::watchdog::{self, Task};
-use crate::{Mux, counters};
+use crate::{Outputs, counters};
 
 /// RMT entries of the longest frame: one per mark and space pair.
 pub const PULSES_MAX: usize = FRAME_MAX / 2;
@@ -71,9 +71,12 @@ impl Default for TxMemory {
     }
 }
 
+/// The RMT channel of the transmitter, once configured.
+pub type RmtChannel = rmt::Channel<'static, Async, Tx>;
+
 pub struct Transmitter {
-    rmt: rmt::Channel<'static, Async, Tx>,
-    mux: Mux<'static>,
+    rmt: RmtChannel,
+    outputs: Outputs,
     /// The RMT source clock, in which the carrier is counted.
     source_hz: u32,
     divider: u8,
@@ -99,23 +102,26 @@ pub struct Sent {
 
 impl Transmitter {
     /// Configures `creator`, an RMT channel with the three after it free (their memory blocks are
-    /// taken), on `pin`. `source_hz` is the RMT clock, `Rmt::frequency`.
+    /// taken). `wire` gives it its pin, unless `outputs` does; `source_hz` is the RMT clock,
+    /// `Rmt::frequency`.
     pub fn new(
         creator: impl TxChannelCreator<'static, Async>,
-        pin: impl PeripheralOutput<'static>,
-        mux: Mux<'static>,
+        wire: impl FnOnce(RmtChannel) -> RmtChannel,
+        mut outputs: Outputs,
         source_hz: u32,
         mem: &'static mut TxMemory,
     ) -> Result<Self, ConfigError> {
         let divider = u8::try_from(source_hz / TICK_HZ).map_err(|_| ConfigError::UnreachableTargetFrequency)?;
         let carrier = carrier_cycles(source_hz, CARRIER_START_HZ, DUTY_DEFAULT_PERCENT);
-        let rmt = creator.configure_tx(&config(divider, carrier))?.with_pin(pin);
-        Ok(Self { rmt, mux, source_hz, divider, carrier, mem })
+        let rmt = wire(creator.configure_tx(&config(divider, carrier))?);
+        // Only now that the channel is configured is its output low.
+        outputs.select(Channel::FIRST);
+        Ok(Self { rmt, outputs, source_hz, divider, carrier, mem })
     }
 
-    /// Selects `ch` on the mux, for the console. SIG is low between keys.
+    /// Selects `ch`, for the console. SIG is low between keys.
     pub fn select(&mut self, ch: Channel) {
-        self.mux.select(ch);
+        self.outputs.select(ch);
     }
 
     /// Where the signal of the next key goes, before [`Self::send`].
@@ -126,9 +132,9 @@ impl Transmitter {
     /// Sends the key in [`Self::signal`] on `lane`: its intro, then the repeats that fill
     /// `hold_ms`. Returns at the end of the last mark.
     pub async fn send(&mut self, lane: Channel, hold_ms: u32) -> Result<Sent, TxError> {
-        let Self { rmt, mux, source_hz, divider, carrier, mem } = self;
+        let Self { rmt, outputs, source_hz, divider, carrier, mem } = self;
         let TxMemory { signal, pulses } = &mut **mem;
-        mux.select(lane);
+        outputs.select(lane);
         let wanted = signal.carrier_cycles(*source_hz);
         if wanted != *carrier {
             rmt.apply_config(&config(*divider, wanted)).map_err(TxError::Config)?;
