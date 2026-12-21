@@ -20,8 +20,20 @@ use log::error;
 use crate::tx::{Transmitter, TxError};
 use crate::watchdog::{self, Task};
 
-/// Those who can wait for a job: the 22 HTTP workers and the console.
-pub const CLIENTS: usize = 23;
+/// The connections the HTTP server serves at once.
+///
+/// Over Ethernet 20 (16 waiting senders, plus status, learning and events), and two more because a
+/// worker is still hanging up for a moment after its client has its reply. Over Wi-Fi the driver
+/// needs much of their memory: one for each channel, two more, and another two on the mini, which
+/// has the room.
+pub const HTTP_WORKERS: usize = match (cfg!(feature = "wifi"), cfg!(feature = "mini")) {
+    (false, _) => LANES + 6,
+    (true, false) => LANES + 2,
+    (true, true) => LANES + 4,
+};
+
+/// Those who can wait for a job: the HTTP workers and the console.
+pub const CLIENTS: usize = HTTP_WORKERS + 1;
 
 /// The arbiter looks at its queue at least this often, so that the watchdog sees it alive.
 const WAIT_MAX: Duration = Duration::from_secs(1);

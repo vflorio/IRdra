@@ -12,6 +12,8 @@ pub struct BoardStatus<'a> {
     pub last_reset: ResetReason,
     pub identity: &'a Identity,
     pub link: LinkStatus,
+    /// The Wi-Fi network the board is set to join, whether it has or not.
+    pub ssid: Option<&'a str>,
     pub ipv4: Option<Ipv4Config>,
     /// Jobs on each channel, the running one included.
     pub queued: [u8; LANES],
@@ -29,7 +31,7 @@ pub struct Counters {
     pub undecoded: u32,
     /// HTTP requests answered with an error status.
     pub refused: u32,
-    /// Times the Ethernet link went down.
+    /// Times the link went down.
     pub link_drops: u32,
 }
 

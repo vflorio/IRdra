@@ -32,7 +32,7 @@ pub enum Task {
     Arbiter,
     /// The executor of every task but the arbiter and the receiver.
     Main,
-    /// The network stack, each time it reads the link from the PHY.
+    /// The network stack, each time it looks at the link.
     Network,
 }
 

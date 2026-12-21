@@ -4,6 +4,7 @@ use core::fmt;
 use core::net::Ipv4Addr;
 
 use crate::net::{Hostname, Ipv4Config};
+use crate::wifi::{SSID_MAX, WifiNetwork};
 
 /// Where the board's IPv4 address comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub struct Settings {
     /// `None` for the name derived from the MAC.
     pub hostname: Option<Hostname>,
     pub addressing: Addressing,
+    /// The network to join, for a build with Wi-Fi.
+    pub wifi: Option<WifiNetwork>,
 }
 
 impl fmt::Display for Settings {
@@ -28,9 +31,10 @@ impl fmt::Display for Settings {
             None => f.write_str("default hostname, ")?,
         }
         match self.addressing {
-            Addressing::Dhcp => f.write_str("address from DHCP"),
-            Addressing::Static(cfg) => write!(f, "static address {cfg}"),
+            Addressing::Dhcp => f.write_str("address from DHCP")?,
+            Addressing::Static(cfg) => write!(f, "static address {cfg}")?,
         }
+        self.wifi.as_ref().map_or(Ok(()), |network| write!(f, ", Wi-Fi network {network}"))
     }
 }
 
@@ -96,7 +100,7 @@ fn checked(cfg: Ipv4Config) -> Result<Ipv4Config, AddressError> {
 }
 
 /// Size of the stored settings, a whole number of flash words.
-pub const RECORD_LEN: usize = 52;
+pub const RECORD_LEN: usize = 152;
 
 /// `IRD` and the version of the layout:
 ///
@@ -110,11 +114,23 @@ pub const RECORD_LEN: usize = 52;
 /// | 8–11 | address |
 /// | 12–15 | gateway |
 /// | 16–47 | hostname, then zeros |
-/// | 48–51 | CRC-32 of the bytes before, little endian |
-const MAGIC: [u8; 4] = *b"IRD\x01";
+/// | 48 | length of the Wi-Fi network's name, 0 for no network |
+/// | 49 | length of its password |
+/// | 50–51 | 0 |
+/// | 52–83 | the name, then zeros |
+/// | 84–147 | the password, then zeros |
+/// | 148–151 | CRC-32 of the bytes before, little endian |
+const MAGIC: [u8; 4] = *b"IRD\x02";
+/// The version before Wi-Fi, still read: its CRC is at byte 48, and nothing follows.
+const MAGIC_1: [u8; 4] = *b"IRD\x01";
 const STATIC: u8 = 1;
 const GATEWAY: u8 = 2;
+const HOSTNAME_AT: usize = 16;
+const WIFI_AT: usize = 48;
+const SSID_AT: usize = 52;
+const PASSWORD_AT: usize = SSID_AT + SSID_MAX;
 const CRC_AT: usize = RECORD_LEN - 4;
+const CRC_AT_1: usize = WIFI_AT;
 
 /// The flash holds something, but not valid settings: half written, or of another version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,7 +150,15 @@ impl Settings {
         let name = self.hostname.as_ref().map_or("", Hostname::as_str);
         // At most HOSTNAME_MAX, 32.
         record[6] = name.len() as u8;
-        record[16..16 + name.len()].copy_from_slice(name.as_bytes());
+        record[HOSTNAME_AT..HOSTNAME_AT + name.len()].copy_from_slice(name.as_bytes());
+        if let Some(network) = &self.wifi {
+            let (ssid, password) = (network.ssid().as_bytes(), network.password().as_bytes());
+            // At most SSID_MAX and PASSWORD_MAX, 32 and 63.
+            record[WIFI_AT] = ssid.len() as u8;
+            record[WIFI_AT + 1] = password.len() as u8;
+            record[SSID_AT..SSID_AT + ssid.len()].copy_from_slice(ssid);
+            record[PASSWORD_AT..PASSWORD_AT + password.len()].copy_from_slice(password);
+        }
         let crc = crc32(&record[..CRC_AT]);
         record[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
         record
@@ -145,9 +169,19 @@ impl Settings {
         if record.iter().all(|&b| b == 0xff) {
             return Ok(None);
         }
-        if record[..4] != MAGIC || record[CRC_AT..] != crc32(&record[..CRC_AT]).to_le_bytes() {
+        let crc_at = match record[..4] {
+            _ if record[..4] == MAGIC => CRC_AT,
+            _ if record[..4] == MAGIC_1 => CRC_AT_1,
+            _ => return Err(BadRecord),
+        };
+        if record[crc_at..crc_at + 4] != crc32(&record[..crc_at]).to_le_bytes() {
             return Err(BadRecord);
         }
+        // `len` bytes of text in the field at `from`.
+        let text = |from: usize, to: usize, len: u8| {
+            let field = record[from..to].get(..usize::from(len)).ok_or(BadRecord)?;
+            core::str::from_utf8(field).map_err(|_| BadRecord)
+        };
         let address = |at: usize| Ipv4Addr::new(record[at], record[at + 1], record[at + 2], record[at + 3]);
         let flag = |flag| record[4] & flag != 0;
         let addressing = if flag(STATIC) {
@@ -157,10 +191,16 @@ impl Settings {
         } else {
             Addressing::Dhcp
         };
-        let name = record[16..CRC_AT].get(..usize::from(record[6])).ok_or(BadRecord)?;
-        let name = core::str::from_utf8(name).map_err(|_| BadRecord)?;
+        let name = text(HOSTNAME_AT, WIFI_AT, record[6])?;
         let hostname = (!name.is_empty()).then(|| name.parse()).transpose().map_err(|_| BadRecord)?;
-        Ok(Some(Self { hostname, addressing }))
+        let wifi = if crc_at == CRC_AT && record[WIFI_AT] != 0 {
+            let ssid = text(SSID_AT, PASSWORD_AT, record[WIFI_AT])?;
+            let password = text(PASSWORD_AT, CRC_AT, record[WIFI_AT + 1])?;
+            Some(WifiNetwork::new(ssid, password).map_err(|_| BadRecord)?)
+        } else {
+            None
+        };
+        Ok(Some(Self { hostname, addressing, wifi }))
     }
 }
 
@@ -177,6 +217,20 @@ mod tests {
 
     fn fixed(address: &str, gateway: Option<&str>) -> Addressing {
         Addressing::Static(parse_static(address, gateway).unwrap())
+    }
+
+    fn network() -> WifiNetwork {
+        WifiNetwork::new("my lab", "secret-1").unwrap()
+    }
+
+    /// `settings` as the firmware before Wi-Fi stored them, in a sector otherwise erased.
+    fn version_1(settings: &Settings) -> [u8; RECORD_LEN] {
+        let mut record = [0xff; RECORD_LEN];
+        record[..CRC_AT_1].copy_from_slice(&settings.to_record()[..CRC_AT_1]);
+        record[..4].copy_from_slice(&MAGIC_1);
+        let crc = crc32(&record[..CRC_AT_1]);
+        record[CRC_AT_1..CRC_AT_1 + 4].copy_from_slice(&crc.to_le_bytes());
+        record
     }
 
     #[test]
@@ -213,8 +267,10 @@ mod tests {
     fn records_round_trip() {
         for addressing in [Addressing::Dhcp, fixed("10.1.2.3/8", None), fixed("192.168.1.50/24", Some("192.168.1.1"))] {
             for hostname in [None, Some("a"), Some("rack-2"), Some("abcdefghijklmnopqrstuvwxyz-12345")] {
-                let settings = Settings { hostname: hostname.map(|h| h.parse().unwrap()), addressing };
-                assert_eq!(Settings::from_record(&settings.to_record()), Ok(Some(settings)));
+                for wifi in [None, Some(network()), WifiNetwork::new(&"n".repeat(32), &"p".repeat(63)).ok()] {
+                    let settings = Settings { hostname: hostname.map(|h| h.parse().unwrap()), addressing, wifi };
+                    assert_eq!(Settings::from_record(&settings.to_record()), Ok(Some(settings)));
+                }
             }
         }
     }
@@ -225,9 +281,24 @@ mod tests {
     }
 
     #[test]
+    fn records_from_before_wifi_are_read() {
+        for hostname in [None, Some("rack-2"), Some("abcdefghijklmnopqrstuvwxyz-12345")] {
+            let hostname = hostname.map(|h| h.parse().unwrap());
+            let settings = Settings { hostname, addressing: fixed("192.168.1.50/24", Some("192.168.1.1")), wifi: None };
+            let mut record = version_1(&settings);
+            assert_eq!(Settings::from_record(&record), Ok(Some(settings)));
+            record[20] ^= 1;
+            assert_eq!(Settings::from_record(&record), Err(BadRecord));
+        }
+    }
+
+    #[test]
     fn any_damaged_byte_is_found() {
-        let settings =
-            Settings { hostname: Some("rack-2".parse().unwrap()), addressing: fixed("192.168.1.50/24", None) };
+        let settings = Settings {
+            hostname: Some("rack-2".parse().unwrap()),
+            addressing: fixed("192.168.1.50/24", None),
+            wifi: Some(network()),
+        };
         for at in 0..RECORD_LEN {
             let mut record = settings.to_record();
             record[at] ^= 0x10;
@@ -239,7 +310,8 @@ mod tests {
     #[test]
     fn a_record_with_a_good_crc_is_still_checked() {
         let sealed = |change: &dyn Fn(&mut [u8; RECORD_LEN])| {
-            let mut record = Settings { hostname: None, addressing: fixed("10.0.0.1/8", None) }.to_record();
+            let mut record =
+                Settings { hostname: None, addressing: fixed("10.0.0.1/8", None), wifi: Some(network()) }.to_record();
             change(&mut record);
             let crc = crc32(&record[..CRC_AT]);
             record[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
@@ -249,6 +321,9 @@ mod tests {
         assert_eq!(sealed(&|r| r[5] = 40), Err(BadRecord), "prefix");
         assert_eq!(sealed(&|r| r[6] = 200), Err(BadRecord), "hostname length");
         assert_eq!(sealed(&|r| r[6] = 2), Err(BadRecord), "hostname characters");
+        assert_eq!(sealed(&|r| r[WIFI_AT] = 33), Err(BadRecord), "network name length");
+        assert_eq!(sealed(&|r| r[WIFI_AT + 1] = 7), Err(BadRecord), "password length");
+        assert_eq!(sealed(&|r| r[SSID_AT] = 0xc3), Err(BadRecord), "network name encoding");
     }
 
     #[test]
@@ -257,7 +332,10 @@ mod tests {
         let settings = Settings {
             hostname: Some("rack-2".parse().unwrap()),
             addressing: fixed("192.168.1.50/24", Some("192.168.1.1")),
+            wifi: None,
         };
         assert_eq!(settings.to_string(), "hostname rack-2, static address 192.168.1.50/24 via 192.168.1.1");
+        let settings = Settings { wifi: Some(network()), ..Settings::default() };
+        assert_eq!(settings.to_string(), r#"default hostname, address from DHCP, Wi-Fi network "my lab""#);
     }
 }

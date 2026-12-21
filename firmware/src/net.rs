@@ -1,6 +1,8 @@
-//! The Ethernet driver as embassy-net sees it: esp-hal's, with the outgoing checksums computed
-//! by smoltcp, and received frames handed over a few at a time (see [`RX_BATCH`]).
+//! The board's network driver as embassy-net sees it: esp-hal's for Ethernet or esp-radio's for
+//! Wi-Fi, with received frames handed over a few at a time (see [`RX_BATCH`]), the outgoing checksums
+//! computed by smoltcp, and the stack shown to the watchdog as alive.
 //!
+//! The checksums matter for Ethernet; over Wi-Fi smoltcp computes and verifies them all anyway.
 //! esp-hal hands every checksum to the EMAC (`Checksum::None`: smoltcp neither computes nor
 //! verifies them) and asks the EMAC to insert them on transmit. The EMAC can only do that for a
 //! frame that fits whole in its TX FIFO: for a longer one it skips the insertion, the frame leaves
@@ -11,9 +13,14 @@
 //! the same values when the frame fits, and leaves them when it does not. Received frames are
 //! still verified by the EMAC alone.
 
+use core::future::Future;
+use core::pin::pin;
 use core::task::Context;
 
 use embassy_net_driver::{Capabilities, Checksum, Driver, HardwareAddress, LinkState};
+use embassy_time::{Duration, Timer};
+
+use crate::watchdog::{self, Task};
 
 /// Frames the stack takes before the other tasks run.
 ///
@@ -23,21 +30,25 @@ use embassy_net_driver::{Capabilities, Checksum, Driver, HardwareAddress, LinkSt
 /// reconnecting back to back, 4 % were refused without a limit; with 2, none.
 const RX_BATCH: usize = 2;
 
-/// The Ethernet driver, with checksums computed by smoltcp on transmit, and frames received a few
-/// at a time.
-pub struct BoardEthernet<D> {
+/// The stack looks at the link each time it runs: at least this often, even on a silent network.
+const CHECK_IN_PERIOD: Duration = Duration::from_secs(1);
+/// How late it may be before it is taken for stuck.
+const CHECK_IN_ALLOWANCE: Duration = Duration::from_secs(5);
+
+/// A network driver, adapted to the board's needs: see the module.
+pub struct BoardDriver<D> {
     driver: D,
     /// Frames received since the other tasks last ran.
     batch: usize,
 }
 
-impl<D> BoardEthernet<D> {
+impl<D> BoardDriver<D> {
     pub fn new(driver: D) -> Self {
         Self { driver, batch: 0 }
     }
 }
 
-impl<D: Driver> Driver for BoardEthernet<D> {
+impl<D: Driver> Driver for BoardDriver<D> {
     type RxToken<'a>
         = D::RxToken<'a>
     where
@@ -64,6 +75,9 @@ impl<D: Driver> Driver for BoardEthernet<D> {
     }
 
     fn link_state(&mut self, cx: &mut Context) -> LinkState {
+        watchdog::check_in(Task::Network, CHECK_IN_ALLOWANCE);
+        // Registers a wake-up for the next one; the timer itself is not kept.
+        let _ = pin!(Timer::after(CHECK_IN_PERIOD)).poll(cx);
         self.driver.link_state(cx)
     }
 

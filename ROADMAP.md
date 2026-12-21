@@ -257,27 +257,47 @@ It runs the same firmware, built with the feature `mini`.
 - [ ] On the mini: the boot log says `(mini)`; `./console.sh -d 2 $(seq 0 7)` and a `send` on each channel light only that channel's LED; none lights at power-on or on reset.
 - [ ] Codes sent by the mini, seen by the receivers of a full board: `tools/loopback.py` takes the board that sends and the board that listens as two addresses. `tools/load.py` takes the number of channels from `/status`.
 
-RAM of the mini as built now: 92 KiB of statics and 100 KiB of stack in the main DRAM, against 163 and 29 on the full board. 13 KiB more are the learner's history, which it never uses: leave it out if they are needed.
+RAM of the mini before Wi-Fi: 92 KiB of statics and 100 KiB of stack in the main DRAM, against 163 and 29 on the full board. With it (phase 9), 60 KiB of stack are left. 13 KiB more are the learner's history, which it never uses: leave it out if they are needed.
 
 Exit check: every protocol sent on every channel of the mini decodes on the full board.
 Status: built, not yet run on a board.
 
 ## Phase 9 — Wi-Fi
 
-For places without a free Ethernet port. The mini has nothing else; the full board is built for one or the other, and Ethernet stays as it is.
+For places without a free Ethernet port. The mini has nothing else; the full board is built for one or the other (`--features wifi`), and Ethernet stays as it is.
 
 The biggest unknown is RAM, so a spike comes first, on whichever board is at hand:
 
-- [ ] Spike: `esp-radio` as an embassy-net driver in place of `offline`, credentials from the build environment, `GET /status` answered. Measure the heap it takes at rest and under `tools/load.py`, and the stack left.
+- [x] Spike: `esp-radio` on its own, in a program since removed, credentials from the build environment, any HTTP request answered with the state of the heap. Measure the heap at rest and with many requests at once.
+  - On the full board: the radio takes 44 KiB of heap, and a scan leaves 52 KiB of the 96 of `dram2` free at the lowest. The driver also has about 20 KiB of statics; its code takes 50 KiB of IRAM, of which the firmware uses 12.
+  - Joined, at −50 to −61 dBm: 52 KiB free at rest, 49 at the lowest with 3 clients asking without a pause (250 requests/s), 44 with 16 clients opening a connection per request.
+  - A connection that stays open answers in 9 ms (p99 17 ms); one connection per request takes 24 ms (p99 42 ms), and is refused when no worker is free. Hence phase 10.
+  - After leaving the network, 5 times out of 5 it came back: in 2.5 s with a fixed address, 2 of them the spike's own pause, but in 14.7 s with DHCP.
   - `esp-radio` 1.0.0-beta.1 is the release for esp-hal 1.2, which the firmware uses. 1.0.0-rc.0 wants esp-hal 1.3 and Rust 1.100: move all the esp crates together, or not at all.
   - It needs a heap (`esp-alloc`), the only one in the firmware: nothing else may allocate.
   - Room for it on the full board: 43 KiB of Ethernet DMA go away, and `dram2` (96 KiB, all HTTP buffers now) is nearly freed by phase 10. If the spike does not fit before that, cut the HTTP workers for the time being.
-- [ ] Credentials in flash, next to the address: `net wifi <ssid> <password>` on the console. Neither `net` nor `/status` nor the log ever shows the password.
-  - A new version of the settings record; one of the old version is still read. Console lines grow past 64 characters, and names with spaces need quoting.
-- [ ] Reconnection: forever, with a growing pause up to some 10 s, without a reboot. Power saving off, or replies wait for the next beacon.
-- [ ] Link state in `/status` for Wi-Fi: up, network name, signal strength, drops. The network task checks in with the watchdog as it does now from the PHY.
-- [ ] A fixed address: `net static` works as on Ethernet. Clients use the address; the `.local` name stays, for finding a board.
-- [ ] IR timing with the radio busy: `tools/loopback.py` and `tools/load.py` while the board is flooded with requests. The start of a repeat must stay within the 0.26 ms measured in phase 6: the arbiter's interrupt has to keep its priority over the radio's tasks.
+- [x] RAM, until phase 10 frees the HTTP buffers: `firmware/src/wifi.rs` has a heap of 62 KiB on the full board, 34 in `dram2` and 28 in the main DRAM, and 64 on the mini. The HTTP workers go down to 18 with 512-byte socket buffers on the full board, and to 12 on the mini. 23 KiB are left for the stack on the full board, 60 on the mini.
+  - The driver may hold 12 frames at once each way instead of 32, so that a burst cannot fill the heap: at most 49 of the 62 KiB used under a flood of requests.
+  - Interrupts run on the stack of the thread they cut into, the arbiter's included; `esp-rtos` adds 6 KiB for them to the stack of every thread of the driver.
+- [x] Credentials in flash, next to the address: `net wifi <ssid> <password>` on the console, `net wifi forget`. Neither `net` nor `/status` nor the log ever shows the password: a line about Wi-Fi that does not parse is not quoted in the log either.
+  - Version 2 of the settings record; version 1 is still read. Console lines are up to 128 characters, and words with spaces go in double quotes.
+- [x] DHCP after a reconnection: `discover_timeout` down from 10 s to 2. The address comes 4 s after joining, instead of 12.
+- [x] Reconnection: forever, after 1, 2, 4, 8, then 10 s, without a reboot (`core/src/wifi.rs`). Power saving off, or replies wait for the next beacon.
+  - Checked by making the driver leave the network: joined again after 1 s, with an address at once if it is fixed, after 5 s with DHCP. With a network that does not exist, the console and the rest go on.
+  - [ ] Checked with the access point itself off and on.
+- [x] Link state in `/status` for Wi-Fi: `ssid`, `signalDbm`, `linkDrops`. The network task checks in with the watchdog each time it looks at the link, once a second at least, whatever the driver.
+- [x] A fixed address: `net static` works as on Ethernet. Clients use the address; the `.local` name stays, for finding a board.
+- [~] IR timing with the radio busy. How late the 92 repeats of a key held 10 s start, by the board's own clock, with 12 clients asking for `/status` and sending raw keys back to back as the load:
+
+  | | flash at 40 MHz | at 80 MHz |
+  | --- | --- | --- |
+  | Ethernet, idle | 28 µs, at most 45 | |
+  | Wi-Fi, idle | 158 µs, at most 200 | 88 µs, at most 129 |
+  | Wi-Fi, loaded | 220 µs, at most 382 | 121 µs, at most 187 |
+
+  - The driver keeps emptying the instruction cache, so the arbiter's code is read from the flash again for every frame: `flash.sh` now sets it to 80 MHz, which brings the lateness within the 0.26 ms of phase 6.
+  - `tools/load.py` over Wi-Fi: 16 channels at once, all complete.
+  - [ ] The same as the receivers see it, with `tools/loopback.py`: it needs a LED in front of them.
 
 Exit check: both boards answer over Wi-Fi, come back on their own after the access point restarts, and pass the timing checks under load.
 

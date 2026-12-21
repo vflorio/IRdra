@@ -345,7 +345,7 @@ struct StatusBody<'a> {
     last_reset: &'static str,
     hostname: &'a str,
     mac: Text<17>,
-    link: LinkBody,
+    link: LinkBody<'a>,
     ipv4: Option<Ipv4Body>,
     queued: [u8; LANES],
     counters: CountersBody,
@@ -370,10 +370,12 @@ impl From<&Counters> for CountersBody {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LinkBody {
+struct LinkBody<'a> {
     up: bool,
     speed_mbps: Option<u16>,
     duplex: Option<&'static str>,
+    ssid: Option<&'a str>,
+    signal_dbm: Option<i8>,
 }
 
 #[derive(Serialize)]
@@ -393,7 +395,7 @@ impl<'a> From<&BoardStatus<'a>> for StatusBody<'a> {
             last_reset: board.last_reset.name(),
             hostname: board.identity.hostname.as_str(),
             mac: text(board.identity.mac),
-            link: LinkBody::from(board.link),
+            link: LinkBody::new(board.link, board.ssid),
             ipv4: board.ipv4.map(Ipv4Body::from),
             queued: board.queued,
             counters: CountersBody::from(&board.counters),
@@ -401,17 +403,19 @@ impl<'a> From<&BoardStatus<'a>> for StatusBody<'a> {
     }
 }
 
-impl From<LinkStatus> for LinkBody {
-    fn from(link: LinkStatus) -> Self {
+impl<'a> LinkBody<'a> {
+    fn new(link: LinkStatus, ssid: Option<&'a str>) -> Self {
+        let body = Self { up: link.is_up(), speed_mbps: None, duplex: None, ssid, signal_dbm: None };
         match link {
-            LinkStatus::Down => Self { up: false, speed_mbps: None, duplex: None },
-            LinkStatus::Up { speed, duplex } => Self {
-                up: true,
+            LinkStatus::Down => body,
+            LinkStatus::Wifi { signal_dbm } => Self { signal_dbm: Some(signal_dbm), ..body },
+            LinkStatus::Ethernet { speed, duplex } => Self {
                 speed_mbps: Some(speed.mbps()),
                 duplex: Some(match duplex {
                     Duplex::Half => "half",
                     Duplex::Full => "full",
                 }),
+                ..body
             },
         }
     }
@@ -428,13 +432,13 @@ mod tests {
     use core::net::Ipv4Addr;
 
     use super::*;
-    use crate::net::{Identity, Speed};
+    use crate::net::{Identity, MacAddress, Speed};
     use crate::status::ResetReason;
 
     const LIMITS: Limits = Limits { head: 1024, total: 2048 };
 
     fn identity() -> Identity {
-        Identity::from_base_mac([0x24, 0x0a, 0xc4, 0x12, 0x34, 0x56])
+        Identity::from_mac(MacAddress::new([0x24, 0x0a, 0xc4, 0x12, 0x34, 0x59]))
     }
 
     fn board(identity: &Identity) -> BoardStatus<'_> {
@@ -443,7 +447,8 @@ mod tests {
             uptime_ms: 12_345,
             last_reset: ResetReason::PowerOn,
             identity,
-            link: LinkStatus::Up { speed: Speed::Mbps100, duplex: Duplex::Full },
+            link: LinkStatus::Ethernet { speed: Speed::Mbps100, duplex: Duplex::Full },
+            ssid: None,
             ipv4: Some(Ipv4Config {
                 address: Ipv4Addr::new(192, 168, 1, 50),
                 prefix_len: 24,
@@ -483,7 +488,7 @@ mod tests {
             body,
             format!(r#"{{"board":"{}","version":"0.1.0","uptimeMs":12345,"lastReset":"powerOn","#, board::NAME)
                 + r#""hostname":"irdra-123459","mac":"24:0a:c4:12:34:59","#
-                + r#""link":{"up":true,"speedMbps":100,"duplex":"full"},"#
+                + r#""link":{"up":true,"speedMbps":100,"duplex":"full","ssid":null,"signalDbm":null},"#
                 + r#""ipv4":{"address":"192.168.1.50","prefixLen":24,"gateway":"192.168.1.1"},"#
                 + &format!(r#""queued":[0,0,0,1{others}],"counters":{{"framesSent":[0,0,0,42{others}],"#)
                 + r#""captures":5,"undecoded":1,"refused":2,"linkDrops":0}}"#
@@ -495,7 +500,20 @@ mod tests {
         let id = identity();
         let board = BoardStatus { link: LinkStatus::Down, ipv4: None, ..board(&id) };
         let (_, body) = exchange(b"GET /status HTTP/1.1\r\n\r\n", &board);
-        assert!(body.contains(r#""link":{"up":false,"speedMbps":null,"duplex":null},"ipv4":null,"#), "{body}");
+        let link = r#""link":{"up":false,"speedMbps":null,"duplex":null,"ssid":null,"signalDbm":null},"ipv4":null,"#;
+        assert!(body.contains(link), "{body}");
+    }
+
+    #[test]
+    fn status_over_wifi() {
+        let id = identity();
+        let link = |link| {
+            let board = BoardStatus { link, ssid: Some("my \"lab\""), ..board(&id) };
+            exchange(b"GET /status HTTP/1.1\r\n\r\n", &board).1
+        };
+        let up = r#""link":{"up":true,"speedMbps":null,"duplex":null,"ssid":"my \"lab\"","signalDbm":-58},"#;
+        assert!(link(LinkStatus::Wifi { signal_dbm: -58 }).contains(up));
+        assert!(link(LinkStatus::Down).contains(r#""up":false"#));
     }
 
     #[test]
@@ -506,6 +524,9 @@ mod tests {
             version: "0.1.0+0123456789abcdef0123456789abcdef01234567-dirty",
             uptime_ms: u64::MAX,
             last_reset: ResetReason::StuckTask,
+            link: LinkStatus::Wifi { signal_dbm: -100 },
+            // Escaped, each takes two characters.
+            ssid: Some(&"\"".repeat(crate::wifi::SSID_MAX)),
             ipv4: Some(Ipv4Config { address: far, prefix_len: 24, gateway: Some(far) }),
             counters: Counters {
                 frames_sent: [u32::MAX; LANES],

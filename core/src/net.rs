@@ -1,10 +1,10 @@
-//! Network identity and state of the board: MAC address, hostname, Ethernet link, IPv4 address.
+//! Network identity and state of the board: MAC address, hostname, link, IPv4 address.
 
 use core::fmt::{self, Write};
 use core::net::Ipv4Addr;
 use core::str::FromStr;
 
-/// An Ethernet MAC address.
+/// The MAC address of a network interface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacAddress([u8; 6]);
 
@@ -19,6 +19,11 @@ impl MacAddress {
         let mut octets = base;
         octets[5] = octets[5].wrapping_add(3);
         Self(octets)
+    }
+
+    /// The Wi-Fi MAC of an ESP32 as a station: its factory base MAC.
+    pub fn wifi_from_base(base: [u8; 6]) -> Self {
+        Self(base)
     }
 
     pub fn octets(self) -> [u8; 6] {
@@ -106,9 +111,8 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// Derives the whole identity from the chip's factory base MAC.
-    pub fn from_base_mac(base: [u8; 6]) -> Self {
-        let mac = MacAddress::ethernet_from_base(base);
+    /// Derives the whole identity from the MAC of the interface in use.
+    pub fn from_mac(mac: MacAddress) -> Self {
         Self { mac, hostname: Hostname::for_board(mac) }
     }
 
@@ -139,16 +143,23 @@ pub enum Duplex {
     Full,
 }
 
-/// The Ethernet link as the PHY reports it.
+/// The link as the Ethernet PHY or the radio reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkStatus {
     Down,
-    Up { speed: Speed, duplex: Duplex },
+    Ethernet {
+        speed: Speed,
+        duplex: Duplex,
+    },
+    /// Joined to a network, whose signal is this strong.
+    Wifi {
+        signal_dbm: i8,
+    },
 }
 
 impl LinkStatus {
     pub fn is_up(self) -> bool {
-        matches!(self, Self::Up { .. })
+        self != Self::Down
     }
 }
 
@@ -156,13 +167,14 @@ impl fmt::Display for LinkStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Down => f.write_str("down"),
-            Self::Up { speed, duplex } => {
+            Self::Ethernet { speed, duplex } => {
                 let duplex = match duplex {
                     Duplex::Half => "half",
                     Duplex::Full => "full",
                 };
                 write!(f, "up, {} Mbit/s {duplex} duplex", speed.mbps())
             }
+            Self::Wifi { signal_dbm } => write!(f, "up, signal {signal_dbm} dBm"),
         }
     }
 }
@@ -197,6 +209,10 @@ mod tests {
 
     const BASE: [u8; 6] = [0x24, 0x0a, 0xc4, 0x12, 0x34, 0x56];
 
+    fn identity() -> Identity {
+        Identity::from_mac(MacAddress::ethernet_from_base(BASE))
+    }
+
     #[test]
     fn ethernet_mac_is_base_plus_3() {
         assert_eq!(MacAddress::ethernet_from_base(BASE).octets(), [0x24, 0x0a, 0xc4, 0x12, 0x34, 0x59]);
@@ -215,7 +231,7 @@ mod tests {
 
     #[test]
     fn hostname_from_last_three_bytes() {
-        let id = Identity::from_base_mac(BASE);
+        let id = identity();
         assert_eq!(id.hostname.as_str(), "irdra-123459");
     }
 
@@ -233,27 +249,28 @@ mod tests {
 
     #[test]
     fn a_given_hostname_replaces_the_derived_one() {
-        let named = Identity::from_base_mac(BASE).named(Some("rack-2".parse().unwrap()));
+        let named = identity().named(Some("rack-2".parse().unwrap()));
         assert_eq!(named.hostname.as_str(), "rack-2");
-        assert_eq!(Identity::from_base_mac(BASE).named(None), Identity::from_base_mac(BASE));
+        assert_eq!(identity().named(None), identity());
     }
 
     #[test]
     fn link_change_reports_only_transitions() {
-        let up = LinkStatus::Up { speed: Speed::Mbps100, duplex: Duplex::Full };
+        let up = LinkStatus::Ethernet { speed: Speed::Mbps100, duplex: Duplex::Full };
         assert_eq!(link_change(LinkStatus::Down, LinkStatus::Down), None);
         assert_eq!(link_change(LinkStatus::Down, up), Some(up));
         assert_eq!(link_change(up, up), None);
         assert_eq!(link_change(up, LinkStatus::Down), Some(LinkStatus::Down));
-        let slower = LinkStatus::Up { speed: Speed::Mbps10, duplex: Duplex::Full };
+        let slower = LinkStatus::Ethernet { speed: Speed::Mbps10, duplex: Duplex::Full };
         assert_eq!(link_change(up, slower), Some(slower));
     }
 
     #[test]
     fn link_display() {
         assert_eq!(LinkStatus::Down.to_string(), "down");
-        let up = LinkStatus::Up { speed: Speed::Mbps100, duplex: Duplex::Full };
+        let up = LinkStatus::Ethernet { speed: Speed::Mbps100, duplex: Duplex::Full };
         assert_eq!(up.to_string(), "up, 100 Mbit/s full duplex");
+        assert_eq!(LinkStatus::Wifi { signal_dbm: -58 }.to_string(), "up, signal -58 dBm");
     }
 
     #[test]

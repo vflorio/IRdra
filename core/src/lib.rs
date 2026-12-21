@@ -29,6 +29,7 @@ pub mod signal;
 pub mod status;
 mod text;
 pub mod watch;
+pub mod wifi;
 
 pub use channel::{Channel, InvalidChannel};
 pub use code::{Code, CodeError, Protocol};

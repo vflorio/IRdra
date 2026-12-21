@@ -1,6 +1,7 @@
 //! IRdra firmware: the network, the HTTP API, the IR transmitter and the serial bench console.
 //!
 //! It is built for the full board, or for the mini with the feature `mini`: see `irdra_core::board`.
+//! The network is Ethernet, or Wi-Fi with the feature `wifi`, which the mini always has.
 //! What differs here is the wiring, in [`boot`]; the mini also has no `receiver` and no `learner`.
 //!
 //! Every decision is made in `irdra-core`; the tasks here only move bytes:
@@ -12,6 +13,7 @@
 //!   `/events`;
 //! - `net_runner`: the embassy-net stack over the board's driver;
 //! - `net_watch`: logs the board's address as it comes and goes;
+//! - `wifi_station`: joins the Wi-Fi network, and joins it again when it is lost;
 //! - `mdns_responder`: the board's name and service, for hosts that look for it;
 //! - `http_worker`, [`HTTP_WORKERS`] of them: one TCP socket each, request bytes into
 //!   `api::serve`, its reply back out; a send request goes to the queue, and its worker waits for
@@ -41,9 +43,9 @@ use esp_backtrace as _;
 use esp_hal::Async;
 use esp_hal::clock::CpuClock;
 use esp_hal::efuse;
-#[cfg(not(feature = "mini"))]
+#[cfg(not(feature = "wifi"))]
 use esp_hal::ethernet::clock::ApllClock;
-#[cfg(not(feature = "mini"))]
+#[cfg(not(feature = "wifi"))]
 use esp_hal::ethernet::{Ethernet, EthernetDmaStorage, RmiiPinBundle};
 use esp_hal::gpio::{Level, Output, OutputConfig};
 use esp_hal::interrupt::Priority;
@@ -59,36 +61,38 @@ use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::uart::{self, Uart};
 use esp_println::{print, println};
+#[cfg(feature = "wifi")]
+use esp_radio::wifi::{Interface, WifiController};
 use esp_rtos::embassy::InterruptExecutor;
-use irdra::arbiter::{self, Client};
+use irdra::arbiter::{self, Client, HTTP_WORKERS};
 use irdra::learn::{self, LEARNED, Subscription};
-#[cfg(not(feature = "mini"))]
-use irdra::net::BoardEthernet;
-#[cfg(feature = "mini")]
-use irdra::offline::{Offline, link_status};
-#[cfg(not(feature = "mini"))]
+use irdra::net::BoardDriver;
+#[cfg(not(feature = "wifi"))]
 use irdra::phy::{BoardPhy, link_status};
 use irdra::reset::{self, Cause};
 #[cfg(not(feature = "mini"))]
 use irdra::rx::{self, Receiver};
 use irdra::settings::{Store, StoreError};
 use irdra::tx::{Transmitter, TxMemory};
+#[cfg(feature = "wifi")]
+use irdra::wifi::{self, link_status};
 use irdra::{Outputs, counters, mdns, watchdog};
 use irdra_core::api::{self, Served};
 use irdra_core::board;
 #[cfg(not(feature = "mini"))]
 use irdra_core::capture::Grouper;
 use irdra_core::console::{
-    Command, CommandError, Edit, Line, LineEditor, NetChange, RECEIVER_COMMANDS, SEND_USAGE, parse_command,
+    Command, CommandError, Edit, Line, LineEditor, NetChange, RECEIVER_COMMANDS, SEND_USAGE, loggable, parse_command,
 };
 use irdra_core::history::History;
 use irdra_core::http::{self, HttpError, Limits};
 use irdra_core::loopback::{self, Mismatch, Seen};
-use irdra_core::net::{Identity, Ipv4Config};
+use irdra_core::net::{Identity, Ipv4Config, MacAddress};
 use irdra_core::sched::{LANES, Outcome};
 use irdra_core::send::{Id, SendError};
 use irdra_core::settings::{Addressing, Settings};
 use irdra_core::status::{BoardStatus, ResetReason};
+use irdra_core::wifi::WifiNetwork;
 use irdra_core::{Channel, Code};
 use log::{error, info, warn};
 use static_cell::{ConstStaticCell, StaticCell};
@@ -99,10 +103,8 @@ esp_bootloader_esp_idf::esp_app_desc!();
 const VERSION: &str = env!("IRDRA_VERSION");
 
 const HTTP_PORT: u16 = 80;
-/// Connections served at once: 20 (16 waiting senders, plus status, learning and events), and two
-/// more because a worker is still hanging up for a moment after its client has its reply. The
-/// console has the one client that is left.
-const HTTP_WORKERS: usize = arbiter::CLIENTS - 1;
+/// How long a DHCP server has to answer a request for an address before it is repeated.
+const DHCP_DISCOVER_TIMEOUT: Duration = Duration::from_secs(2);
 /// A client from which nothing comes for this long while its request is incomplete is dropped, so
 /// it cannot hold a worker.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -117,8 +119,9 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// A comment goes out on an event stream silent for this long. A client that does not acknowledge
 /// it within `HTTP_TIMEOUT` is dropped.
 const EVENTS_KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(15);
-/// TCP receive and transmit buffers of each worker's socket.
-const SOCKET_BUFFER: usize = 1024;
+/// TCP receive and transmit buffers of each worker's socket. On the full board the Wi-Fi driver takes
+/// half of them: a request or a reply over 512 bytes then costs one more round trip.
+const SOCKET_BUFFER: usize = if cfg!(feature = "wifi") && !cfg!(feature = "mini") { 512 } else { 1024 };
 /// Request buffer of each worker, for the head and the bodies that fit after it.
 const REQUEST_BUFFER: usize = 1024;
 /// The buffer for larger requests, shared: room for any raw key (two frames of 512 durations of up
@@ -132,24 +135,28 @@ const RESPONSE_MAX: usize = 1024;
 /// Sockets in the stack: one per HTTP worker, plus DHCP and mDNS.
 const SOCKETS: usize = HTTP_WORKERS + 2;
 
-#[cfg(not(feature = "mini"))]
-type NetDriver = BoardEthernet<Ethernet<'static, Async, BoardPhy>>;
-#[cfg(feature = "mini")]
-type NetDriver = Offline;
+#[cfg(not(feature = "wifi"))]
+type NetDriver = BoardDriver<Ethernet<'static, Async, BoardPhy>>;
+#[cfg(feature = "wifi")]
+type NetDriver = BoardDriver<Interface>;
 type Stack = embassy_net::Stack<'static>;
 
 static IDENTITY: StaticCell<Identity> = StaticCell::new();
+/// The settings the board booted with.
+static SETTINGS: StaticCell<Settings> = StaticCell::new();
+/// Those in flash, for the console.
+static STORE: StaticCell<Store> = StaticCell::new();
 /// Frames the EMAC can receive before the network stack takes them. Those that find no room are
 /// lost, and a lost SYN costs its client a second: 20 clients that connect at once send as many in
 /// a row, and on the board 8 buffers lost one SYN in four from 8 clients, 24 hardly any from 20.
-#[cfg(not(feature = "mini"))]
+#[cfg(not(feature = "wifi"))]
 const ETHERNET_RX_FRAMES: usize = 24;
-#[cfg(not(feature = "mini"))]
+#[cfg(not(feature = "wifi"))]
 const ETHERNET_TX_FRAMES: usize = 4;
-#[cfg(not(feature = "mini"))]
+#[cfg(not(feature = "wifi"))]
 type DmaStorage = EthernetDmaStorage<ETHERNET_RX_FRAMES, ETHERNET_TX_FRAMES>;
 /// DMA descriptors and buffers (about 43 KiB), built in place rather than on the stack.
-#[cfg(not(feature = "mini"))]
+#[cfg(not(feature = "wifi"))]
 static DMA_STORAGE: ConstStaticCell<DmaStorage> = ConstStaticCell::new(DmaStorage::new());
 static MDNS_BUFFERS: ConstStaticCell<mdns::Buffers> = ConstStaticCell::new(mdns::Buffers::new());
 static NET_RESOURCES: NetResources = NetResources(ConstStaticCell::new(StackResources::new()));
@@ -180,9 +187,9 @@ struct HttpMemory {
 type LargeRequestLock = Mutex<CriticalSectionRawMutex, &'static mut [u8; LARGE_REQUEST_BUFFER]>;
 static LARGE_REQUEST: StaticCell<LargeRequestLock> = StaticCell::new();
 
-/// The 96 KiB of HTTP buffers fill `dram2`, the RAM the bootloader leaves free once the
-/// application runs, which keeps the main DRAM for the statics and the stack. That RAM is
-/// not initialised at boot: [`http_memory`] zeroes it.
+/// The HTTP buffers, 96 KiB with 22 workers, are in `dram2`, the RAM the bootloader leaves free once
+/// the application runs, which keeps the main DRAM for the statics and the stack. That RAM is not
+/// initialised at boot: [`http_memory`] zeroes it.
 #[esp_hal::ram(reclaimed)]
 static mut HTTP_MEMORY: MaybeUninit<HttpMemory> = MaybeUninit::uninit();
 
@@ -239,9 +246,9 @@ fn boot(spawner: Spawner, p: Peripherals) {
     // before anything is logged: reconfiguring it cuts off whatever is still in its FIFO.
     let uart = Uart::new(p.UART0, uart::Config::default()).expect("UART0 config").with_rx(p.GPIO3).with_tx(p.GPIO1);
 
-    let store = Store::open(p.FLASH);
-    let settings = store.saved().clone();
-    let identity = &*IDENTITY.init(Identity::from_base_mac(base_mac()).named(settings.hostname));
+    let store = STORE.init(Store::open(p.FLASH));
+    let settings = &*SETTINGS.init(store.saved().clone());
+    let identity = &*IDENTITY.init(Identity::from_mac(mac()).named(settings.hostname.clone()));
     log_banner(identity, last_reset);
 
     let out = OutputConfig::default();
@@ -291,10 +298,21 @@ fn boot(spawner: Spawner, p: Peripherals) {
         spawner.spawn(learner(GROUPER.take()).expect("learner task"));
     }
 
-    let about = About { identity, last_reset };
-    #[cfg(feature = "mini")]
-    start_network(spawner, Offline::new(identity.mac.octets()), about, settings.addressing, http_clients);
-    #[cfg(not(feature = "mini"))]
+    let about = About { identity, last_reset, settings };
+    // Without its network, for whatever reason, the console still works, for bench checks.
+    #[cfg(feature = "wifi")]
+    match wifi::start(p.WIFI, settings.wifi.as_ref()) {
+        Ok((controller, station)) => {
+            if settings.wifi.is_some() {
+                spawner.spawn(wifi_station(controller).expect("Wi-Fi task"));
+            } else {
+                warn!("no Wi-Fi network to join: set it with net wifi <network> <password>, then reboot");
+            }
+            start_network(spawner, BoardDriver::new(station), about, http_clients);
+        }
+        Err(e) => error!("Wi-Fi init failed, running without network: {e:?}"),
+    }
+    #[cfg(not(feature = "wifi"))]
     {
         let phy = BoardPhy::new(Output::new(p.GPIO12, Level::Low, out));
         let pins = RmiiPinBundle {
@@ -310,10 +328,8 @@ fn boot(spawner: Spawner, p: Peripherals) {
         };
         match Ethernet::new(p.ETH, DMA_STORAGE.take(), identity.mac.octets(), phy, pins) {
             Ok(eth) => {
-                let eth = BoardEthernet::new(eth.into_async());
-                start_network(spawner, eth, about, settings.addressing, http_clients);
+                start_network(spawner, BoardDriver::new(eth.into_async()), about, http_clients);
             }
-            // The console still works without the network, for bench checks.
             Err(e) => error!("Ethernet init failed, running without network: {e:?}"),
         }
     }
@@ -324,23 +340,17 @@ fn log_banner(identity: &Identity, last_reset: ResetReason) {
     info!("last reset: {}", last_reset.name());
 }
 
-/// The chip's factory base MAC, from which the Ethernet MAC and the hostname are derived.
-fn base_mac() -> [u8; 6] {
-    let mut mac = [0u8; 6];
-    mac.copy_from_slice(efuse::base_mac_address().as_bytes());
-    mac
+/// The MAC of the board's network interface, derived from the chip's factory base MAC.
+fn mac() -> MacAddress {
+    let mut base = [0u8; 6];
+    base.copy_from_slice(efuse::base_mac_address().as_bytes());
+    if cfg!(feature = "wifi") { MacAddress::wifi_from_base(base) } else { MacAddress::ethernet_from_base(base) }
 }
 
-fn start_network(
-    spawner: Spawner,
-    driver: NetDriver,
-    about: About,
-    addressing: Addressing,
-    clients: [Client; HTTP_WORKERS],
-) {
+fn start_network(spawner: Spawner, driver: NetDriver, about: About, clients: [Client; HTTP_WORKERS]) {
     let rng = Rng::new();
     let seed = (u64::from(rng.random()) << 32) | u64::from(rng.random());
-    let config = net_config(addressing, about.identity);
+    let config = net_config(about.settings.addressing, about.identity);
     let (stack, runner) = embassy_net::new(driver, config, NET_RESOURCES.0.take(), seed);
 
     spawner.spawn(net_runner(runner).expect("net runner task"));
@@ -358,6 +368,8 @@ fn net_config(addressing: Addressing, identity: &Identity) -> embassy_net::Confi
     match addressing {
         Addressing::Dhcp => {
             let mut dhcp = DhcpConfig::default();
+            // The first request often finds the link not ready yet, and is lost.
+            dhcp.retry_config.discover_timeout = core::time::Duration::from(DHCP_DISCOVER_TIMEOUT).into();
             dhcp.hostname = heapless::String::try_from(identity.hostname.as_str()).ok();
             embassy_net::Config::dhcpv4(dhcp)
         }
@@ -401,6 +413,12 @@ async fn net_runner(mut runner: Runner<'static, NetDriver>) -> ! {
     runner.run().await
 }
 
+#[cfg(feature = "wifi")]
+#[embassy_executor::task]
+async fn wifi_station(controller: WifiController<'static>) -> ! {
+    wifi::run(controller).await
+}
+
 #[embassy_executor::task]
 async fn mdns_responder(stack: Stack, identity: &'static Identity, buffers: &'static mut mdns::Buffers) -> ! {
     mdns::run(stack, identity, HTTP_PORT, VERSION, buffers).await
@@ -411,11 +429,11 @@ async fn net_watch(stack: Stack) -> ! {
     loop {
         stack.wait_config_up().await;
         match stack.config_v4() {
-            Some(cfg) => info!("network up: {}", ipv4_config(&cfg)),
-            None => info!("network up"),
+            Some(cfg) => info!("address {}", ipv4_config(&cfg)),
+            None => info!("address set"),
         }
         stack.wait_config_down().await;
-        warn!("network configuration lost");
+        warn!("address lost");
     }
 }
 
@@ -428,6 +446,7 @@ fn ipv4_config(cfg: &StaticConfigV4) -> Ipv4Config {
 struct About {
     identity: &'static Identity,
     last_reset: ResetReason,
+    settings: &'static Settings,
 }
 
 /// What `/status` reports on.
@@ -450,6 +469,7 @@ impl Board {
             last_reset: self.about.last_reset,
             identity: self.about.identity,
             link: link_status(),
+            ssid: self.about.settings.wifi.as_ref().filter(|_| cfg!(feature = "wifi")).map(WifiNetwork::ssid),
             ipv4: self.stack.config_v4().as_ref().map(ipv4_config),
             queued,
             counters: counters::read(),
@@ -762,14 +782,14 @@ async fn hang_up(socket: &mut TcpSocket<'_>) {
 }
 
 #[embassy_executor::task]
-async fn console(uart: Uart<'static, Async>, client: Client, store: Store) -> ! {
+async fn console(uart: Uart<'static, Async>, client: Client, store: &'static mut Store) -> ! {
     converse(uart, Console { client, store }).await
 }
 
 /// What the commands work with.
 struct Console {
     client: Client,
-    store: Store,
+    store: &'static mut Store,
 }
 
 /// Reads lines from the terminal and runs them, forever.
@@ -818,19 +838,23 @@ fn echo(edit: Edit) -> Option<Line> {
     None
 }
 
+/// What a console command leaves to wait for.
+enum Waiting {
+    Send { lane: Channel, code: Code, hold_ms: u32 },
+    Learn,
+    Loopback(Channel),
+}
+
 /// Runs a console command; a send is queued behind the HTTP requests for its channel.
 async fn run(line: &str, console: &mut Console) {
-    let Console { client, store } = console;
-    match parse_command(line) {
-        Ok(Command::Select(ch)) => {
-            arbiter::select(ch);
-            log_selected(ch);
-        }
-        Ok(Command::Send { lane, code, hold_ms }) => {
+    let waiting = start(line, console.store);
+    let client = &mut console.client;
+    match waiting {
+        Some(Waiting::Send { lane, code, hold_ms }) => {
             let sent = send_key(client, lane, code, hold_ms).await;
             log_console_send(lane, code, hold_ms, sent);
         }
-        Ok(Command::Learn) => {
+        Some(Waiting::Learn) => {
             let after = learn::latest().await;
             log_learning();
             match learn::wait_after(after, Instant::now() + CONSOLE_LEARN_TIMEOUT).await {
@@ -838,16 +862,36 @@ async fn run(line: &str, console: &mut Console) {
                 None => log_no_capture(),
             }
         }
-        Ok(Command::Loopback(lane)) => loop_back(client, lane).await,
+        Some(Waiting::Loopback(lane)) => loop_back(client, lane).await,
+        None => {}
+    }
+}
+
+/// Does all of a command that needs no waiting, which keeps the settings out of the task.
+fn start(line: &str, store: &mut Store) -> Option<Waiting> {
+    match parse_command(line) {
+        Ok(Command::Send { lane, code, hold_ms }) => return Some(Waiting::Send { lane, code, hold_ms }),
+        Ok(Command::Learn) => return Some(Waiting::Learn),
+        Ok(Command::Loopback(lane)) => return Some(Waiting::Loopback(lane)),
+        Ok(Command::Select(ch)) => {
+            arbiter::select(ch);
+            log_selected(ch);
+        }
         Ok(Command::ShowNet) => print_settings(store.saved()),
         Ok(Command::SetNet(change)) => save_settings(store, change),
         Ok(Command::Reboot) => reset::restart(Cause::Reboot),
         Err(e) => log_command_error(line, e),
     }
+    None
 }
 
 fn print_settings(settings: &Settings) {
     println!("{settings}");
+    #[cfg(feature = "wifi")]
+    {
+        let (most, size) = wifi::heap_use();
+        println!("link {}, at most {most} of {size} bytes of heap used since boot", link_status());
+    }
 }
 
 fn save_settings(store: &mut Store, change: NetChange) {
@@ -935,5 +979,5 @@ fn log_console_send(lane: Channel, code: Code, hold_ms: u32, sent: Result<Outcom
 }
 
 fn log_command_error(line: &str, e: CommandError) {
-    warn!("{line:?}: {e}");
+    warn!("{:?}: {e}", loggable(line));
 }

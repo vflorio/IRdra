@@ -4,7 +4,7 @@ An ESP32-POE-ISO emits the modulated IR pulse on GPIO4 and picks the channel wit
 A CD74HC4067 mux routes the pulse to one of 16 outputs; two ULN2803A sink the current of the IR LED on that channel.
 Two receivers capture codes from the original remotes.
 
-The board is driven over Ethernet: a client sends it a sequence of IR codes and a channel, and the board composes the pulses, transmits them and replies once transmission is done.
+The board is driven over the network, Ethernet or Wi-Fi: a client sends it a sequence of IR codes and a channel, and the board composes the pulses, transmits them and replies once transmission is done.
 It also learns: point a remote at the receivers, press a key, and the board reports the decoded code, its carrier and the raw timings.
 
 [![Schematic](schema/schematic.png)](schema/schematic.png)
@@ -20,7 +20,7 @@ It also learns: point a remote at the receivers, press a key, and the board repo
   Requests for different channels are accepted in parallel but transmitted one frame-group at a time, so the firmware's core is a scheduler, not just a queue.
 - **Never switch channel while SIG is high.** The four select lines are not written at the same instant; switching mid-pulse would leak a few nanoseconds of carrier onto other channels. The scheduler switches only between frames, with the transmitter idle low.
 - **No LED lights up at boot.** Before the firmware drives GPIO4, R0 (10 kΩ) holds SIG low, whatever channel the floating or pulled-up select lines happen to pick; the ULN2803A inputs of the unselected channels float and stay off.
-- **Bare metal, no heap.** Rust on esp-hal with the embassy async executor. Every buffer has a fixed size, so the limits below are hard limits and requests over them are refused up front, never half-executed.
+- **Bare metal, no heap** but the one the Wi-Fi driver needs for itself. Rust on esp-hal with the embassy async executor. Every buffer has a fixed size, so the limits below are hard limits and requests over them are refused up front, never half-executed.
 
 ### Boards
 
@@ -32,7 +32,8 @@ One firmware, built for either of two boards. What follows describes the full on
 | Channels | 16, through a CD74HC4067 and two ULN2803A | 8, each on its own GPIO, through one ULN2803A |
 | Transmitter pin | GPIO4 (SIG) | CH0–CH7 on GPIO 23, 22, 21, 19, 18, 17, 16, 4 |
 | Receivers | TSOP38238 and TSMP98000 | none: `/learn` and `/events` answer `404` |
-| Network | Ethernet | none yet, console only: Wi-Fi is [phase 9](ROADMAP.md#phase-9--wi-fi) |
+| Network | Ethernet, or Wi-Fi if built with `--features wifi` | Wi-Fi |
+| HTTP connections at once | 22; 18 over Wi-Fi | 12 |
 | Build | default | `--features mini` |
 
 Codes learned on the full board work on the mini as they are.
@@ -61,6 +62,7 @@ The PHY must be powered **after** the RMII clock is running: its nRST is only pu
 ```
 core/       irdra-core: no_std, no hardware, tested on the host with `cargo test`
   net         board identity (MAC, hostname), link and IPv4 state
+  wifi        the Wi-Fi network to join, and when to try again
   settings    the network settings: which make sense, and how they are stored in flash
   mdns        the answers to mDNS queries: the board's name, its address, its service
   watch       which tasks are alive, and which is late
@@ -87,8 +89,8 @@ firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol know
   tx          RMT transmitter: frames out, carrier, timing between frames
   rx          RMT receiver + PCNT: frames in, carrier count
   phy         LAN8710A power sequencing and paced link polling
-  net         the Ethernet driver as the network stack sees it
-  offline     a link that never comes up, in place of the mini's Wi-Fi
+  wifi        the radio and its heap, and the task that keeps the board on its network
+  net         the Ethernet or Wi-Fi driver as the network stack sees it
   mdns        the mDNS responder: queries in, answers out
   settings    the network settings in flash
   watchdog    reboots the board when a task or the whole firmware hangs
@@ -266,6 +268,7 @@ One subscriber too many gets `503`.
 `GET /status`, besides what the [example below](#firmware) shows:
 
 - `lastReset` is why the board last started: `powerOn` (the reset button and opening the serial port count as well), `reboot` (from the console), `panic`, `stuckTask` (a task stopped checking in), `watchdog` (the whole firmware hung), `brownOut` or `other`.
+- `link` is the Ethernet link, with `speedMbps` and `duplex`, or the Wi-Fi one, with the `ssid` of the network the board is set to join and, once joined, `signalDbm`: about -50 is strong, below -75 is weak. What does not apply is `null`.
 - `counters` count from boot: `framesSent` on each channel, repeats included; `captures`, the key presses seen by the receivers, and `undecoded`, those no decoder matched; `refused`, the requests answered with an error status; `linkDrops`.
 
 A client that sends nothing for 5 s while its request is incomplete is disconnected.
@@ -281,7 +284,7 @@ Initial sizes, to be tuned once memory use is measured:
 | size of a request, head included | 8 KiB, enough for any raw key; over 1 KiB, one at a time is received |
 | durations per raw frame | 512 (the RMT memory of a channel) |
 | raw frames held at once, all lanes | 32 |
-| concurrent HTTP connections | 22 (16 waiting senders, status, learning and events, and two to spare) |
+| concurrent HTTP connections | 22 (16 waiting senders, status, learning and events, and two to spare); over Wi-Fi 18, and 12 on the mini, since the radio's driver needs the memory. One too many is refused, and may retry |
 | `/events` subscribers | 3 (each holds a connection while it stays) |
 | longest mark in a raw frame | 20 ms, to keep the LEDs out of continuous drive |
 
@@ -300,7 +303,7 @@ Requests for different channels share the transmitter key by key. A client that 
 curl http://<board address>/status
 # {"board":"full","version":"0.1.0+b64f177","uptimeMs":12345,"lastReset":"powerOn",
 #  "hostname":"irdra-123459","mac":"24:0a:c4:12:34:59",
-#  "link":{"up":true,"speedMbps":100,"duplex":"full"},
+#  "link":{"up":true,"speedMbps":100,"duplex":"full","ssid":null,"signalDbm":null},
 #  "ipv4":{"address":"192.168.1.50","prefixLen":24,"gateway":"192.168.1.1"},
 #  "queued":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],   jobs on each channel
 #  "counters":{"framesSent":[3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"captures":0,"undecoded":0,"refused":0,"linkDrops":0}}
@@ -345,6 +348,7 @@ Connect the board over USB, then from `firmware/`:
 ./flash.sh                  # build in release mode and flash
 ./flash.sh -m               # flash, then open the serial monitor
 ./flash.sh -B mini          # build for the mini instead of the full board
+./flash.sh -w               # the full board with Wi-Fi instead of Ethernet
 ./flash.sh -p /dev/ttyUSB0  # pick the port explicitly
 ```
 
@@ -353,7 +357,7 @@ The script sources `~/export-esp.sh` on its own.
 ### Check
 
 ```sh
-./check.sh   # from the repository root: fmt, clippy and tests of core/, tests of tools/, build and clippy of firmware/, for both boards
+./check.sh   # from the repository root: fmt, clippy and tests of core/, tests of tools/, build and clippy of firmware/, for both boards and both networks
 ```
 
 ### Console
@@ -377,8 +381,13 @@ net static 192.168.1.50/24 192.168.1.1     a fixed address, and the gateway if t
 net dhcp                                   back to DHCP
 net hostname rack-2                        another name, for DHCP and mDNS
 net hostname default                       back to irdra-xxxxxx
+net wifi "My network" "its password"       the Wi-Fi network to join; quotes only if there are spaces
+net wifi forget                            no network, and its password erased
 reboot                                     apply them
 ```
+
+Wi-Fi is 2.4 GHz with WPA2. A board that loses its network, or does not find it, tries again forever, at most 10 s apart. Its MAC, and so its default name, are not those it has over Ethernet.
+The password is kept in the flash as it is, so whoever has the board can read it; nothing shows it, neither `net` nor `/status` nor the log, though the terminal echoes it as it is typed. On Wi-Fi builds `net` also shows the link and the most the driver has used of its heap.
 
 Two boards must not be given the same name: the board does not check. If the settings in flash cannot be read, it starts with the defaults. Saving can delay a key being sent by some tens of milliseconds.
 

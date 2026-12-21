@@ -14,15 +14,15 @@ pub mod mdns;
 #[cfg(not(feature = "mini"))]
 pub mod mux;
 pub mod net;
-#[cfg(feature = "mini")]
-pub mod offline;
-#[cfg(not(feature = "mini"))]
+#[cfg(not(feature = "wifi"))]
 pub mod phy;
 pub mod reset;
 pub mod rx;
 pub mod settings;
 pub mod tx;
 pub mod watchdog;
+#[cfg(feature = "wifi")]
+pub mod wifi;
 
 /// What routes the transmitter to a channel.
 #[cfg(feature = "mini")]

@@ -14,7 +14,9 @@ path = "./src/bin/phy_probe.rs"
 
 [features]
 # Builds for the mini instead of the full board: see README.md, Boards.
-mini = ["irdra-core/mini"]
+mini = ["irdra-core/mini", "wifi"]
+# Wi-Fi instead of Ethernet: a choice for the full board, all there is on the mini.
+wifi = ["dep:esp-alloc", "dep:esp-radio", "esp-rtos/esp-alloc", "esp-rtos/esp-radio"]
 
 [dependencies]
 esp-hal                = { version = "~1.2.2", features = ["esp32", "log-04", "unstable"] }
@@ -22,6 +24,8 @@ esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32", "log-04"] }
 esp-backtrace          = { version = "0.20.0", features = ["custom-halt", "esp32", "panic-handler", "println"] }
 esp-println            = { version = "0.18.0", features = ["esp32", "log-04"] }
 esp-storage            = { version = "0.10.0", features = ["esp32"] }
+esp-alloc              = { version = "0.11.0", features = ["esp32", "internal-heap-stats"], optional = true }
+esp-radio              = { version = "=1.0.0-beta.1", features = ["esp32", "log-04", "unstable", "wifi"], optional = true }
 esp-rtos               = { version = "0.4.0", features = ["esp32", "embassy", "log-04"] }
 embassy-executor       = "0.10.0"
 embassy-futures        = "0.1.2"
@@ -39,6 +43,10 @@ static_cell            = "2.1.1"
 [profile.dev]
 # The default debug profile is too slow and too big for the chip: always optimize.
 opt-level = "s"
+
+# The radio needs it: see the documentation of esp-radio.
+[profile.release.package.esp-radio]
+opt-level = 3
 
 [profile.release]
 codegen-units = 1

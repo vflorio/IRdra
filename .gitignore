@@ -20,3 +20,5 @@ __pycache__
 rustc-ice-*.txt
 
 *.old*
+
+.env.*

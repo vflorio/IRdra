@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Everything that must pass before a commit: format, lints and tests of core/, tests of tools/, build and
-# lints of firmware/. What depends on the board runs for both: the full one, and the mini.
+# lints of firmware/. What depends on the board runs for each build: the full one, with
+# Ethernet and with Wi-Fi, and the mini.
 #
 # Usage: ./check.sh
 set -euo pipefail
@@ -30,12 +31,14 @@ step "tools: test"
 
 step "firmware: fmt"
 (cd firmware && cargo fmt --check)
-# The full board last, so that its build is the one left in target/.
-for board in mini full; do
+# The default build last, so that it is the one left in target/.
+for board in mini wifi full; do
   features=()
-  if [[ $board == mini ]]; then features=(--features mini); fi
+  bins=(--bins)
+  # Without phy-probe, which is about Ethernet and does not link with the radio.
+  if [[ $board != full ]]; then features=(--features "$board") bins=(--bin irdra); fi
   step "firmware: build, $board"
-  (cd firmware && cargo build --release "${features[@]}")
+  (cd firmware && cargo build --release "${bins[@]}" "${features[@]}")
   step "firmware: clippy, $board"
   (cd firmware && cargo clippy --release "${features[@]}" -- -D warnings)
 done

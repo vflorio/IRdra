@@ -2,7 +2,7 @@
 include = ["esp-config.toml"]
 
 [target.xtensa-esp32-none-elf]
-runner = "espflash flash --monitor --chip esp32"
+runner = "espflash flash --monitor --chip esp32 --flash-freq 80mhz"
 
 [build]
 rustflags = [
@@ -12,4 +12,4 @@ rustflags = [
 target = "xtensa-esp32-none-elf"
 
 [unstable]
-build-std = ["core"]
+build-std = ["alloc", "core"]

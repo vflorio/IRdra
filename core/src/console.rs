@@ -8,9 +8,10 @@ use crate::code::{Code, CodeError};
 use crate::key::HOLD_MAX_MS;
 use crate::net::{Hostname, HostnameError};
 use crate::settings::{AddressError, Addressing, Settings, parse_static};
+use crate::wifi::{WifiNetwork, WifiNetworkError};
 
-/// Longest line the console accepts.
-pub const LINE_MAX: usize = 64;
+/// Longest line the console accepts: enough for `net wifi` with the longest name and password.
+pub const LINE_MAX: usize = 128;
 
 pub type Line = heapless::String<LINE_MAX>;
 
@@ -74,6 +75,8 @@ pub enum NetChange {
     Addressing(Addressing),
     /// `net hostname <name>`, or `net hostname default`.
     Hostname(Option<Hostname>),
+    /// `net wifi <name> <password>`, or `net wifi forget`.
+    Wifi(Option<WifiNetwork>),
 }
 
 impl NetChange {
@@ -82,6 +85,7 @@ impl NetChange {
         match self {
             Self::Addressing(addressing) => Settings { addressing, ..settings },
             Self::Hostname(hostname) => Settings { hostname, ..settings },
+            Self::Wifi(wifi) => Settings { wifi, ..settings },
         }
     }
 }
@@ -90,7 +94,8 @@ pub const SEND_USAGE: &str = "send <channel> <code> [holdMs]";
 pub const LOOPBACK_USAGE: &str = "loopback <channel>";
 /// The commands that need the receivers, as listed among the others: nothing without them.
 pub const RECEIVER_COMMANDS: &str = if board::RECEIVERS { "learn, loopback <channel>, " } else { "" };
-pub const NET_USAGE: &str = "net [dhcp | static <address>/<prefix> [gateway] | hostname <name> | hostname default]";
+pub const NET_USAGE: &str = "net [dhcp | static <address>/<prefix> [gateway] | hostname <name> | hostname default | \
+    wifi <network> <password> | wifi forget]";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandError {
@@ -106,6 +111,7 @@ pub enum CommandError {
     NetUsage,
     Address(AddressError),
     Hostname(HostnameError),
+    Wifi(WifiNetworkError),
     Code(CodeError),
     /// `holdMs` is not a number, or over [`HOLD_MAX_MS`].
     Hold,
@@ -128,13 +134,37 @@ impl fmt::Display for CommandError {
             Self::NetUsage => write!(f, "usage: {NET_USAGE}"),
             Self::Address(e) => e.fmt(f),
             Self::Hostname(e) => e.fmt(f),
+            Self::Wifi(e) => e.fmt(f),
             Self::Code(e) => write!(f, "code: {e}"),
             Self::Hold => write!(f, "holdMs must be a number of milliseconds up to {HOLD_MAX_MS}"),
         }
     }
 }
 
+/// What follows `net wifi`, the one command whose words may be quoted.
+fn wifi_words(line: &str) -> Option<&str> {
+    ["net", "wifi"].into_iter().try_fold(line, |rest, word| {
+        let rest = rest.trim_start().strip_prefix(word)?;
+        (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
+    })
+}
+
+/// `line` as the log may show it: without the network and the password of `net wifi`.
+pub fn loggable(line: &str) -> &str {
+    // Close enough to hide them from a command that was typed wrong, too.
+    let is_wifi = line.split_whitespace().take(2).any(|word| word.eq_ignore_ascii_case("wifi"));
+    if is_wifi { "net wifi ..." } else { line }
+}
+
 pub fn parse_command(line: &str) -> Result<Command, CommandError> {
+    if let Some(words) = wifi_words(line) {
+        let network = match words.trim() {
+            "" => return Err(CommandError::NetUsage),
+            "forget" => None,
+            words => Some(WifiNetwork::parse(words).map_err(CommandError::Wifi)?),
+        };
+        return Ok(Command::SetNet(NetChange::Wifi(network)));
+    }
     let mut words = line.split_whitespace();
     let mut next = || words.next();
     match (next(), next(), next(), next(), next()) {
@@ -264,6 +294,32 @@ mod tests {
         assert_eq!(parse_command("net hostname a_b"), Err(CommandError::Hostname(HostnameError::Character)));
         let longest = "net static 255.255.255.255/30 255.255.255.255";
         assert!(longest.len() <= LINE_MAX);
+    }
+
+    #[test]
+    fn wifi_commands() {
+        let change = |line: &str| match parse_command(line) {
+            Ok(Command::SetNet(change)) => change.apply(Settings::default()).wifi,
+            other => panic!("{line}: {other:?}"),
+        };
+        let network = WifiNetwork::new("my lab", "secret 1").unwrap();
+        assert_eq!(change(r#" net  wifi "my lab" "secret 1" "#), Some(network));
+        assert_eq!(change("net wifi forget secret-1").unwrap().ssid(), "forget");
+        assert_eq!(change("net wifi forget"), None);
+        assert_eq!(parse_command("net wifi"), Err(CommandError::NetUsage));
+        assert_eq!(parse_command("net wifi lab"), Err(CommandError::Wifi(WifiNetworkError::Syntax)));
+        assert_eq!(parse_command("net wifix lab"), Err(CommandError::NetUsage));
+        let longest = format!("net wifi \"{}\" \"{}\"", "n".repeat(32), "p".repeat(63));
+        assert!(longest.len() <= LINE_MAX && change(&longest).is_some());
+    }
+
+    #[test]
+    fn the_password_is_kept_out_of_the_log() {
+        for line in ["net wifi lab secret-1", " net  wifi \"lab secret-1", "wifi lab secret-1", "net Wifi lab secret-1"]
+        {
+            assert_eq!(loggable(line), "net wifi ...");
+        }
+        assert_eq!(loggable("net static 10.0.0.2"), "net static 10.0.0.2");
     }
 
     #[test]
