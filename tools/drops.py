@@ -20,11 +20,26 @@ from irdra import Board, Error
 IN_FLIGHT = 24
 # Keys are about 70 ms each, and IN_FLIGHT of them wait for each other.
 DRAIN_TIMEOUT_S = 30
+# Right after a cut the board may have no socket listening yet: on the bench, for up to 25 ms.
+REFUSED_MAX_S = 2
+RETRY_PERIOD_S = 0.01
 
 
 def key(n):
     # A device no television nearby should answer to.
     return {"code": f"nec1:222.77:{n % 256}"}
+
+
+def reconnect(connect):
+    """Connects as a controller should: a refusal just after a cut is worth another try."""
+    deadline = time.monotonic() + REFUSED_MAX_S
+    while True:
+        try:
+            return connect()
+        except Error as e:
+            if not isinstance(e.__cause__, ConnectionRefusedError) or time.monotonic() >= deadline:
+                raise
+        time.sleep(RETRY_PERIOD_S)
 
 
 def run(connect, frames, channels, seconds, rng):
@@ -37,7 +52,7 @@ def run(connect, frames, channels, seconds, rng):
     end = time.monotonic() + seconds
     while waiting or time.monotonic() < end:
         closing = time.monotonic() >= end
-        with connect() as controller:
+        with reconnect(connect) as controller:
             if boot not in (None, controller.hello["boot"]):
                 return jobs, cuts, found + ["the board restarted"]
             boot = controller.hello["boot"]

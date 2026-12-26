@@ -303,7 +303,7 @@ Both sides send JSON objects, one per line. The board speaks first:
 - The board forgets when it restarts, and `boot` in its `hello` is then another number. What became of the jobs without an outcome cannot be known: do not repeat a power key blindly.
 - A `refused` job is not remembered. `retry` says whether the same line may work later (a queue is full) or never will. A line that cannot be understood is refused too, with `id` `null` if it was not read.
 - Jobs accepted go on when the connection drops, and are told on the next one if they ended meanwhile. An outcome may have been lost with the connection, and one may be told twice.
-- One controller at a time: a new connection takes the place of the old one. Send a `ping` every 5 s; after 15 s of silence the board closes the connection.
+- One controller at a time: a new connection takes the place of the old one. Just after a drop it may be refused, for some tens of milliseconds: try again. Send a `ping` every 5 s; after 15 s of silence the board closes the connection.
 - A line is at most 8 KiB; a longer one closes the connection.
 
 `tools/control.py` is a client in Python.

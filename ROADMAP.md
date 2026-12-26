@@ -322,15 +322,16 @@ RAM left for the stack, before and after: 29 and 40 KiB on the full board, 23 an
 
 On the boards:
 
-- [~] `tools/load.py` on the mini: 8 channels at once, all complete. Left: the full board, over Ethernet and Wi-Fi.
-- [~] `tools/drops.py` on the mini: 654 jobs and 42 cuts in 45 s, each sent once. Left: the full board, and an hour on each.
+- [~] `tools/load.py` over Wi-Fi: 8 channels at once on the mini, 16 on the full board, all complete. Left: the full board over Ethernet.
+- [~] `tools/drops.py` over Wi-Fi, a minute on each board: some 880 jobs and 59 cuts, each sent once. Left: an hour on each, and the full board over Ethernet.
+  - 3 reconnections in 118 were refused at first, and accepted within 25 ms: a controller must try again.
 - [ ] `tools/loopback.py`: the raw replay goes through the new pool.
-- [~] The heap over Wi-Fi under load, now that it is in other memory: at most 49 of 64 KiB on the mini, with three clients asking for `/status` without a pause and the control connection busy. Left: the full board.
+- [x] The heap over Wi-Fi under load, now that it is in other memory: at most 49 of 64 KiB on the mini, and on the full board, with three clients asking for `/status` without a pause and the control connection busy.
   - A round trip on the control connection takes 9 ms (p99 15) at -70 dBm, 12 (p99 23) under that load; once, in some 5000, a reply took over 3 s. Three clients without a pause find no free HTTP worker one time in eleven.
 - [~] A controller that goes silent is replaced by the next one, and dropped after 15 s if there is none: checked on the mini with a connection left open. Left: with the cable pulled.
 
 Exit check: every channel busy over one connection; with the connection cut at random for an hour, every key is sent exactly once or reported as not sent.
-Status: checked on the mini, not yet on the full board.
+Status: checked on both boards over Wi-Fi, for minutes; not yet with a LED at the receivers.
 
 ## Later
 
