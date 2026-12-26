@@ -5,16 +5,19 @@
 //! ```
 //!
 //! A raw frame is up to 512 numbers, so it is never held whole on the stack: its numbers are
-//! validated one by one as the parser reads them, straight into a slot of the [`RawPool`]. Every
+//! validated one by one as the parser reads them, straight into the blocks of the [`RawPool`]. Every
 //! slot taken is remembered, so that a request refused halfway gives them all back: either the
 //! whole request becomes a job, or nothing is kept.
 
 use core::fmt;
+use core::num::NonZeroU8;
 
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde_json_core::de::Deserializer;
 
+use crate::channel::InvalidChannel;
 use crate::code::{Code, CodeError};
-use crate::key::{Filled, HOLD_MAX_MS, KEY_DELAY_MAX_MS, Key, RAW_SLOTS, RawKey, RawPool, Slot, Source};
+use crate::key::{Filled, HOLD_MAX_MS, KEY_DELAY_MAX_MS, Key, RAW_BLOCKS, RawKey, RawPool, Slot, Source};
 use crate::sched::{KEYS_MAX, Keys};
 use crate::signal::{CARRIER_MAX_HZ, CARRIER_MIN_HZ, Part, RawError};
 
@@ -31,6 +34,8 @@ pub type Name = heapless::String<24>;
 #[derive(Debug, PartialEq, Eq)]
 pub struct SendJob {
     pub id: Option<Id>,
+    /// Only in the lines of the control connection: over HTTP it is in the path.
+    pub channel: Option<u8>,
     pub keys: Keys<Key>,
     pub key_delay_ms: u32,
 }
@@ -42,6 +47,10 @@ pub enum SendError {
     Json(serde_json_core::de::Error),
     UnknownField(Name),
     IdTooLong,
+    /// On the control connection, where both must be given.
+    NoId,
+    NoChannel,
+    Channel(InvalidChannel),
     NoKeys,
     TooManyKeys,
     KeyDelayTooLong,
@@ -51,8 +60,10 @@ pub enum SendError {
     },
     /// The raw frames do not fit in the pool now: retry later.
     PoolFull,
-    /// The channel's queue is full: retry later.
+    /// The channel has as many jobs as it may: retry later.
     LaneFull,
+    /// The queue all channels share has no room for the job now: retry later.
+    QueueFull,
 }
 
 /// What is wrong with one key.
@@ -71,7 +82,7 @@ pub enum KeyError {
 impl SendError {
     /// Whether the client may retry the same request later (`503`), rather than fix it (`400`).
     pub fn is_busy(&self) -> bool {
-        matches!(self, Self::PoolFull | Self::LaneFull)
+        matches!(self, Self::PoolFull | Self::LaneFull | Self::QueueFull)
     }
 }
 
@@ -81,12 +92,16 @@ impl fmt::Display for SendError {
             Self::Json(e) => write!(f, "malformed request: {e}"),
             Self::UnknownField(name) => write!(f, "unknown field `{name}`"),
             Self::IdTooLong => write!(f, "id longer than {ID_MAX} bytes"),
+            Self::NoId => f.write_str("id missing"),
+            Self::NoChannel => f.write_str("channel missing"),
+            Self::Channel(e) => write!(f, "{e}"),
             Self::NoKeys => f.write_str("no keys"),
             Self::TooManyKeys => write!(f, "more than {KEYS_MAX} keys"),
             Self::KeyDelayTooLong => write!(f, "keyDelayMs over {KEY_DELAY_MAX_MS}"),
             Self::Key { index, error } => write!(f, "keys[{index}]: {error}"),
-            Self::PoolFull => write!(f, "no room for the raw frames ({RAW_SLOTS} at once on the board), retry later"),
+            Self::PoolFull => f.write_str("no room for the raw frames on the board, retry later"),
             Self::LaneFull => f.write_str("the channel's queue is full, retry later"),
+            Self::QueueFull => f.write_str("the board's queue is full, retry later"),
         }
     }
 }
@@ -107,28 +122,39 @@ impl fmt::Display for KeyError {
 
 /// Parses a send request. Raw frames go into `pool`; on error, nothing stays in it.
 pub fn parse_send(body: &[u8], pool: &mut RawPool) -> Result<SendJob, SendError> {
-    let mut ctx = Ctx { pool, error: None, taken: heapless::Vec::new(), key: 0 };
-    let mut de = serde_json_core::de::Deserializer::new(body, None);
-    let parsed = JobSeed(&mut ctx).deserialize(&mut de).and_then(|job| de.end().map(|_| job));
+    parse_into(body, pool, |ctx, de| JobSeed { ctx, addressed: false }.deserialize(de)).map_err(|(error, _)| error)
+}
+
+/// Parses the whole of `body` with `parse`. On error, what it put in `pool` is taken out again, and
+/// the `id` is returned too, if it was read before the error.
+pub(crate) fn parse_into<'b, T>(
+    body: &'b [u8],
+    pool: &mut RawPool,
+    parse: impl FnOnce(&mut Ctx<'_>, &mut Deserializer<'b, '_>) -> Result<T, serde_json_core::de::Error>,
+) -> Result<T, (SendError, Option<Id>)> {
+    let mut ctx = Ctx { pool, error: None, taken: heapless::Vec::new(), key: 0, id: None };
+    let mut de = Deserializer::new(body, None);
+    let parsed = parse(&mut ctx, &mut de).and_then(|value| de.end().map(|_| value));
     parsed.map_err(|json| {
-        ctx.taken.iter().for_each(|&slot| ctx.pool.release_index(slot));
-        ctx.error.take().unwrap_or(SendError::Json(json))
+        ctx.taken.iter().for_each(|&slot| ctx.pool.release_id(slot));
+        (ctx.error.take().unwrap_or(SendError::Json(json)), ctx.id.take())
     })
 }
 
 /// What the visitors share: the pool, the slots taken so far, and the domain error that stopped
 /// the parse (serde only carries its own errors).
-struct Ctx<'p> {
+pub(crate) struct Ctx<'p> {
     pool: &'p mut RawPool,
     error: Option<SendError>,
-    taken: heapless::Vec<u8, RAW_SLOTS>,
+    taken: heapless::Vec<NonZeroU8, RAW_BLOCKS>,
     /// Index of the key being parsed.
     key: usize,
+    id: Option<Id>,
 }
 
 impl Ctx<'_> {
     /// Records why the parse stops, and returns the error that stops it.
-    fn fail<E: serde::de::Error>(&mut self, error: SendError) -> E {
+    pub(crate) fn fail<E: serde::de::Error>(&mut self, error: SendError) -> E {
         self.error.get_or_insert(error);
         E::custom("")
     }
@@ -138,7 +164,12 @@ impl Ctx<'_> {
         self.fail(SendError::Key { index, error })
     }
 
-    fn unknown<E: serde::de::Error>(&mut self, field: &str, in_key: bool) -> E {
+    /// Refuses a field given twice: the slots of the first would be lost.
+    fn once<T, E: serde::de::Error>(&mut self, field: &Option<T>) -> Result<(), E> {
+        if field.is_some() { Err(E::custom("")) } else { Ok(()) }
+    }
+
+    pub(crate) fn unknown<E: serde::de::Error>(&mut self, field: &str, in_key: bool) -> E {
         let mut name = Name::new();
         for c in field.chars() {
             if name.push(c).is_err() {
@@ -149,7 +180,11 @@ impl Ctx<'_> {
     }
 }
 
-struct JobSeed<'c, 'p>(&'c mut Ctx<'p>);
+pub(crate) struct JobSeed<'c, 'p> {
+    pub ctx: &'c mut Ctx<'p>,
+    /// Whether the request says its channel.
+    pub addressed: bool,
+}
 
 impl<'de> DeserializeSeed<'de> for JobSeed<'_, '_> {
     type Value = SendJob;
@@ -167,15 +202,19 @@ impl<'de> Visitor<'de> for JobSeed<'_, '_> {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<SendJob, A::Error> {
-        let ctx = self.0;
-        let (mut id, mut keys, mut key_delay_ms) = (None, None, KEY_DELAY_DEFAULT_MS);
+        let Self { ctx, addressed } = self;
+        let (mut channel, mut keys, mut key_delay_ms) = (None, None, KEY_DELAY_DEFAULT_MS);
         while let Some(field) = map.next_key::<&str>()? {
             match field {
                 "id" => {
                     let text: &str = map.next_value()?;
-                    id = Some(Id::try_from(text).map_err(|_| ctx.fail(SendError::IdTooLong))?);
+                    ctx.id = Some(Id::try_from(text).map_err(|_| ctx.fail(SendError::IdTooLong))?);
                 }
-                "keys" => keys = Some(map.next_value_seed(KeysSeed(ctx))?),
+                "channel" if addressed => channel = Some(map.next_value()?),
+                "keys" => {
+                    ctx.once(&keys)?;
+                    keys = Some(map.next_value_seed(KeysSeed(ctx))?);
+                }
                 "keyDelayMs" => {
                     key_delay_ms = map.next_value()?;
                     if key_delay_ms > KEY_DELAY_MAX_MS {
@@ -186,9 +225,7 @@ impl<'de> Visitor<'de> for JobSeed<'_, '_> {
             }
         }
         let keys = keys.filter(|k: &Keys<Key>| !k.is_empty()).ok_or_else(|| ctx.fail(SendError::NoKeys))?;
-        // The keys own their slots from now on.
-        ctx.taken.clear();
-        Ok(SendJob { id, keys, key_delay_ms })
+        Ok(SendJob { id: ctx.id.clone(), channel, keys, key_delay_ms })
     }
 }
 
@@ -288,8 +325,14 @@ impl<'de> Visitor<'de> for RawSeed<'_, '_> {
         while let Some(field) = map.next_key::<&str>()? {
             match field {
                 "carrierHz" => carrier_hz = Some(map.next_value::<u32>()?),
-                "intro" => intro = Some(map.next_value_seed(FrameSeed(ctx, Part::Intro))?),
-                "repeat" => repeat = Some(map.next_value_seed(FrameSeed(ctx, Part::Repeat))?),
+                "intro" => {
+                    ctx.once(&intro)?;
+                    intro = Some(map.next_value_seed(FrameSeed(ctx, Part::Intro))?);
+                }
+                "repeat" => {
+                    ctx.once(&repeat)?;
+                    repeat = Some(map.next_value_seed(FrameSeed(ctx, Part::Repeat))?);
+                }
                 "minRepeats" => min_repeats = map.next_value()?,
                 other => return Err(ctx.unknown(other, true)),
             }
@@ -318,12 +361,6 @@ impl<'de> DeserializeSeed<'de> for FrameSeed<'_, '_> {
     }
 }
 
-/// Why filling a frame stopped: the JSON, or a duration out of the limits.
-enum Stop<E> {
-    Json(E),
-    Raw(RawError),
-}
-
 impl<'de> Visitor<'de> for FrameSeed<'_, '_> {
     type Value = Slot;
 
@@ -334,18 +371,18 @@ impl<'de> Visitor<'de> for FrameSeed<'_, '_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Slot, A::Error> {
         let FrameSeed(ctx, part) = self;
         let filled = ctx.pool.fill(part, |filler| {
-            while let Some(us) = seq.next_element::<u32>().map_err(Stop::Json)? {
-                filler.push(us).map_err(Stop::Raw)?;
+            while let Some(us) = seq.next_element::<u32>().map_err(Filled::Source)? {
+                filler.push(us)?;
             }
             Ok(())
         });
         let slot = filled.map_err(|stop| match stop {
             Filled::Full => ctx.fail(SendError::PoolFull),
-            Filled::Raw(e) | Filled::Source(Stop::Raw(e)) => ctx.fail_key(KeyError::Raw(e)),
-            Filled::Source(Stop::Json(e)) => e,
+            Filled::Raw(e) => ctx.fail_key(KeyError::Raw(e)),
+            Filled::Source(e) => e,
         })?;
-        // A slot is at most RAW_SLOTS entries in, so `taken` always has room.
-        let _ = ctx.taken.push(slot.index());
+        // A slot has a block at least, so `taken` always has room.
+        let _ = ctx.taken.push(slot.id());
         Ok(slot)
     }
 }
@@ -353,6 +390,7 @@ impl<'de> Visitor<'de> for FrameSeed<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encode::Toggle;
     use crate::key::RawKey;
 
     fn release(job: SendJob, pool: &mut RawPool) {
@@ -368,7 +406,7 @@ mod tests {
     fn refused(body: &str) -> SendError {
         let (parsed, pool) = parse(body);
         // Nothing stays in the pool after a refusal.
-        assert_eq!(pool.free_slots(), RAW_SLOTS, "{body}");
+        assert_eq!(pool.free_blocks(), RAW_BLOCKS, "{body}");
         parsed.unwrap_err()
     }
 
@@ -397,18 +435,20 @@ mod tests {
         let (job, mut pool) = parse(body);
         let job = job.unwrap();
         assert_eq!((job.id.as_deref(), job.key_delay_ms, job.keys.len()), (Some("tv-off"), 100, 3));
-        assert_eq!(pool.free_slots(), RAW_SLOTS - 3);
+        assert_eq!(pool.free_blocks(), RAW_BLOCKS - 3);
         let Source::Raw(RawKey { carrier_hz, intro, repeat: Some(repeat), min_repeats }) =
             &job.keys.front().unwrap().source
         else {
             panic!()
         };
         assert_eq!((*carrier_hz, *min_repeats), (38_000, 1));
-        assert_eq!((pool.frame(intro).durations(), pool.frame(intro).gap_us()), (&[9000, 4500, 560][..], 40_000));
-        assert_eq!(pool.frame(repeat).gap_us(), 96_000);
+        assert_ne!(intro, repeat);
+        let signal = job.keys.front().unwrap().signal(Toggle::default(), &pool).unwrap();
+        assert_eq!((signal.intro().durations(), signal.intro().gap_us()), (&[9000, 4500, 560][..], 40_000));
+        assert_eq!(signal.repeat().unwrap().gap_us(), 96_000);
         assert_eq!(job.keys.iter().nth(2).unwrap().hold_ms, 300);
         release(job, &mut pool);
-        assert_eq!(pool.free_slots(), RAW_SLOTS);
+        assert_eq!(pool.free_blocks(), RAW_BLOCKS);
     }
 
     #[test]
@@ -419,6 +459,10 @@ mod tests {
         assert!(matches!(refused(r#"{"keys":[{"code":"nec1:4:8"}]} x"#), SendError::Json(_)));
         assert_eq!(refused(r#"{"keys":[]}"#), SendError::NoKeys);
         assert_eq!(refused(r#"{"id":"x"}"#), SendError::NoKeys);
+        // Nor is anything kept of a request that is whole, but for what follows it.
+        let raw = r#"{"keys":[{"raw":{"carrierHz":38000,"intro":[560,40000]}}]}"#;
+        assert!(matches!(refused(&format!("{raw} x")), SendError::Json(_)));
+        assert_eq!(refused(r#"{"channel":1}"#), SendError::UnknownField("channel".try_into().unwrap()));
         assert_eq!(refused(r#"{"key":[]}"#), SendError::UnknownField("key".try_into().unwrap()));
         let long_id = format!(r#"{{"id":"{}","keys":[{{"code":"nec1:4:8"}}]}}"#, "x".repeat(ID_MAX + 1));
         assert_eq!(refused(&long_id), SendError::IdTooLong);
@@ -452,20 +496,32 @@ mod tests {
     }
 
     #[test]
+    fn a_field_given_twice_is_refused() {
+        let raw = |fields: &str| refused(&format!(r#"{{"keys":[{{"raw":{{"carrierHz":38000,{fields}}}}}]}}"#));
+        assert!(matches!(raw(r#""intro":[560,40000],"intro":[560,40000]"#), SendError::Json(_)));
+        let twice = raw(r#""intro":[560,40000],"repeat":[560,40000],"repeat":[560,40000]"#);
+        assert!(matches!(twice, SendError::Json(_)));
+        let keys = r#""keys":[{"raw":{"carrierHz":38000,"intro":[560,40000]}}]"#;
+        assert!(matches!(refused(&format!("{{{keys},{keys}}}")), SendError::Json(_)));
+    }
+
+    #[test]
     fn a_full_pool_is_a_busy_refusal_and_keeps_nothing() {
-        let frame = r#"{"raw":{"carrierHz":38000,"intro":[560,40000],"repeat":[560,40000]}}"#;
+        // Every key takes 16 blocks, the most there is.
+        let frame = vec!["560"; 511].join(",");
+        let key = format!(r#"{{"raw":{{"carrierHz":38000,"intro":[{frame},9],"repeat":[{frame},9]}}}}"#);
+        let body = |keys: usize| format!(r#"{{"keys":[{}]}}"#, vec![key.as_str(); keys].join(","));
         let mut pool = RawPool::new();
-        let half = format!(r#"{{"keys":[{}]}}"#, [frame; RAW_SLOTS / 4].join(","));
-        let held = (parse_send(half.as_bytes(), &mut pool).unwrap(), parse_send(half.as_bytes(), &mut pool).unwrap());
-        assert_eq!(pool.free_slots(), 0);
-        let error = parse_send(format!(r#"{{"keys":[{frame}]}}"#).as_bytes(), &mut pool).unwrap_err();
-        assert!(error.is_busy());
-        release(held.0, &mut pool);
-        assert_eq!(pool.free_slots(), RAW_SLOTS / 2);
+        let held = parse_send(body(14).as_bytes(), &mut pool).unwrap();
+        assert_eq!(pool.free_blocks(), RAW_BLOCKS - 14 * 16);
         // A request that runs out halfway gives back what it took.
-        let too_big = format!(r#"{{"keys":[{}]}}"#, [frame; RAW_SLOTS / 4 + 1].join(","));
-        assert_eq!(parse_send(too_big.as_bytes(), &mut pool), Err(SendError::PoolFull));
-        assert_eq!(pool.free_slots(), RAW_SLOTS / 2);
+        let error = parse_send(body(2).as_bytes(), &mut pool).unwrap_err();
+        assert_eq!(error, SendError::PoolFull);
+        assert!(error.is_busy());
+        assert_eq!(pool.free_blocks(), RAW_BLOCKS - 14 * 16);
+        assert!(parse_send(body(1).as_bytes(), &mut pool).is_ok());
+        release(held, &mut pool);
+        assert_eq!(pool.free_blocks(), RAW_BLOCKS - 16);
     }
 
     #[test]

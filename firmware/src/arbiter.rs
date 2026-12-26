@@ -11,7 +11,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
-use irdra_core::queue::{Ended, Queue};
+use irdra_core::queue::{CONTROL_TICKETS, Ended, Queue};
 use irdra_core::sched::{Decision, LANES, Outcome, Ticket};
 use irdra_core::send::{Id, SendError};
 use irdra_core::{Channel, Code};
@@ -20,30 +20,26 @@ use log::error;
 use crate::tx::{Transmitter, TxError};
 use crate::watchdog::{self, Task};
 
-/// The connections the HTTP server serves at once.
-///
-/// Over Ethernet 20 (16 waiting senders, plus status, learning and events), and two more because a
-/// worker is still hanging up for a moment after its client has its reply. Over Wi-Fi the driver
-/// needs much of their memory: one for each channel, two more, and another two on the mini, which
-/// has the room.
-pub const HTTP_WORKERS: usize = match (cfg!(feature = "wifi"), cfg!(feature = "mini")) {
-    (false, _) => LANES + 6,
-    (true, false) => LANES + 2,
-    (true, true) => LANES + 4,
-};
+/// The connections the HTTP server serves at once: two `/events` subscribers, a send and `/status`.
+/// Whoever drives the board all day uses the control connection instead: see [`crate::control`].
+pub const HTTP_WORKERS: usize = 4;
 
 /// Those who can wait for a job: the HTTP workers and the console.
 pub const CLIENTS: usize = HTTP_WORKERS + 1;
+const _: () = assert!(CLIENTS <= CONTROL_TICKETS as usize);
 
 /// The arbiter looks at its queue at least this often, so that the watchdog sees it alive.
 const WAIT_MAX: Duration = Duration::from_secs(1);
 /// How late it may be before it is taken for stuck; the transmitter checks in for every frame.
 const ALLOWANCE: Duration = Duration::from_secs(5);
 
-/// The jobs of every channel and the frames of their raw keys (about 68 KiB).
+/// The jobs of every channel, the frames of their raw keys, and how the last ones of the control
+/// connection ended (about 63 KiB).
 static QUEUE: Mutex<CriticalSectionRawMutex, Queue> = Mutex::new(Queue::new());
 /// How each client's job ended.
 static ENDED: [Signal<CriticalSectionRawMutex, Outcome>; CLIENTS] = [const { Signal::new() }; CLIENTS];
+/// A job of the control connection is over.
+static TELL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// New work for an arbiter that waits.
 static QUEUED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// A channel to select by hand, from the console.
@@ -94,6 +90,25 @@ pub async fn cancel(lane: Channel) -> usize {
     QUEUE.lock().await.cancel(lane, report)
 }
 
+/// Does what a line of the control connection asks, and writes the reply into `out`; returns its
+/// length.
+pub async fn control(line: &[u8], out: &mut [u8]) -> usize {
+    let len = QUEUE.lock().await.control(line, now_us(), out, report);
+    // Not every line queues a job, but looking at the queue once more costs nothing.
+    QUEUED.signal(());
+    len
+}
+
+/// Writes the line for the next job of the control connection that is over; returns its length.
+pub async fn tell(out: &mut [u8]) -> Option<usize> {
+    QUEUE.lock().await.tell(out)
+}
+
+/// Waits until there may be something to [`tell`].
+pub async fn told() {
+    TELL.wait().await;
+}
+
 /// Jobs on each channel, the running one included.
 pub async fn depths() -> [u8; LANES] {
     QUEUE.lock().await.depths()
@@ -106,7 +121,10 @@ pub fn select(ch: Channel) {
 }
 
 fn report(ended: Ended) {
-    ENDED[usize::from(ended.ticket.0)].signal(ended.outcome);
+    match ENDED.get(usize::from(ended.ticket.0)) {
+        Some(client) => client.signal(ended.outcome),
+        None => TELL.signal(()),
+    }
 }
 
 fn now_us() -> u64 {

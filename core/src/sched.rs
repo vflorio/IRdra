@@ -1,6 +1,8 @@
 //! The scheduler: which channel transmits next, and when.
 //!
-//! Every channel has a lane, a FIFO of jobs; a job is one request's keys and its key delay. The
+//! Every channel has a lane, a FIFO of jobs; a job is one request's keys and its key delay. Jobs and
+//! keys are in pools that the lanes share, so the channels in use have the room of those that are
+//! not; [`JOBS_PER_LANE`] keeps one channel from taking it all. The
 //! firmware's arbiter task asks [`Scheduler::next`] what to do, transmits the key it gets (intro
 //! and repeats, holding the transmitter for all its frames), then reports the end of its last mark
 //! and its trailing gap to [`Scheduler::sent`]. The lane is due again after that gap and the key
@@ -20,10 +22,15 @@
 
 use crate::channel::Channel;
 use crate::encode::Toggle;
+use crate::list::{List, Pool};
 
 pub const LANES: usize = Channel::COUNT as usize;
+/// Jobs held at once, all lanes together.
+pub const JOBS_MAX: usize = 64;
+/// Keys held at once, all lanes together.
+pub const QUEUED_KEYS_MAX: usize = 1024;
 /// Jobs a lane holds, the running one included.
-pub const JOBS_PER_LANE: usize = 4;
+pub const JOBS_PER_LANE: usize = 16;
 /// Keys in one job.
 pub const KEYS_MAX: usize = 32;
 
@@ -44,7 +51,10 @@ pub struct Refused<K> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     NoKeys,
+    /// The lane has [`JOBS_PER_LANE`] jobs.
     LaneFull,
+    /// No room for the job, or for all its keys, in what the lanes share.
+    QueueFull,
 }
 
 /// What the arbiter does next.
@@ -81,31 +91,31 @@ pub struct Finished<K> {
 }
 
 #[derive(Debug)]
-struct Job<K> {
+struct Job {
     ticket: Ticket,
-    keys: Keys<K>,
+    keys: List,
     key_delay_us: u32,
     submitted_us: u64,
     first_start_us: Option<u64>,
     cancelled: bool,
 }
 
-impl<K> Job<K> {
-    fn finished(self, end_us: u64) -> Finished<K> {
-        let outcome = match self.first_start_us {
+impl Job {
+    /// How it ended, if its last key ended at `end_us`.
+    fn outcome(&self, end_us: u64) -> Outcome {
+        match self.first_start_us {
             Some(start_us) if self.keys.is_empty() => Outcome::Sent {
                 wait_us: start_us.saturating_sub(self.submitted_us),
                 duration_us: end_us.saturating_sub(start_us),
             },
             _ => Outcome::Cancelled,
-        };
-        Finished { ticket: self.ticket, outcome, unsent: self.keys }
+        }
     }
 }
 
 #[derive(Debug)]
-struct Lane<K> {
-    jobs: heapless::Deque<Job<K>, JOBS_PER_LANE>,
+struct Lane {
+    jobs: List,
     /// When the gap after its last key is over.
     gap_end_us: u64,
     /// When the key delay after that is over too.
@@ -113,21 +123,23 @@ struct Lane<K> {
     toggle: Toggle,
 }
 
-impl<K> Lane<K> {
+impl Lane {
     const fn new() -> Self {
-        Self { jobs: heapless::Deque::new(), gap_end_us: 0, ready_us: 0, toggle: Toggle::new(false) }
+        Self { jobs: List::new(), gap_end_us: 0, ready_us: 0, toggle: Toggle::new(false) }
     }
 
     /// When its next key may go; `None` without work.
-    fn due_us(&self) -> Option<u64> {
-        self.jobs.front().map(|job| job.submitted_us.max(self.ready_us))
+    fn due_us(&self, jobs: &Pool<Job, JOBS_MAX>) -> Option<u64> {
+        jobs.front(&self.jobs).map(|job| job.submitted_us.max(self.ready_us))
     }
 }
 
 /// The lanes, and the key in flight.
 #[derive(Debug)]
 pub struct Scheduler<K> {
-    lanes: [Lane<K>; LANES],
+    lanes: [Lane; LANES],
+    jobs: Pool<Job, JOBS_MAX>,
+    keys: Pool<K, QUEUED_KEYS_MAX>,
     in_flight: Option<Channel>,
     /// Where the round-robin starts: the lane after the one that sent last.
     cursor: u8,
@@ -141,7 +153,7 @@ impl<K> Default for Scheduler<K> {
 
 impl<K> Scheduler<K> {
     pub const fn new() -> Self {
-        Self { lanes: [const { Lane::new() }; LANES], in_flight: None, cursor: 0 }
+        Self { lanes: [const { Lane::new() }; LANES], jobs: Pool::new(), keys: Pool::new(), in_flight: None, cursor: 0 }
     }
 
     /// Queues a job on `lane`: its keys in order, at least `key_delay_us` apart.
@@ -156,11 +168,18 @@ impl<K> Scheduler<K> {
         if keys.is_empty() {
             return Err(Refused { reason: Refusal::NoKeys, keys });
         }
-        let job = Job { ticket, keys, key_delay_us, submitted_us: now_us, first_start_us: None, cancelled: false };
-        self.lanes[usize::from(lane.number())]
-            .jobs
-            .push_back(job)
-            .map_err(|job| Refused { reason: Refusal::LaneFull, keys: job.keys })
+        if let Err(reason) = self.has_room(lane, keys.len()) {
+            return Err(Refused { reason, keys });
+        }
+        // There is room for all of it, as checked just above.
+        let mut queued = List::new();
+        for key in keys {
+            let _ = self.keys.push_back(&mut queued, key);
+        }
+        let job =
+            Job { ticket, keys: queued, key_delay_us, submitted_us: now_us, first_start_us: None, cancelled: false };
+        let _ = self.jobs.push_back(&mut self.lanes[usize::from(lane.number())].jobs, job);
+        Ok(())
     }
 
     /// Jobs on `lane`, the running one included.
@@ -174,9 +193,12 @@ impl<K> Scheduler<K> {
         self.lanes.each_ref().map(|lane| u8::try_from(lane.jobs.len()).unwrap_or(u8::MAX))
     }
 
-    /// Whether `lane` can take another job.
-    pub fn has_room(&self, lane: Channel) -> bool {
-        self.depth(lane) < JOBS_PER_LANE
+    /// Whether `lane` can take another job, of `keys` keys.
+    pub fn has_room(&self, lane: Channel, keys: usize) -> Result<(), Refusal> {
+        if self.depth(lane) >= JOBS_PER_LANE {
+            return Err(Refusal::LaneFull);
+        }
+        if self.jobs.room() == 0 || self.keys.room() < keys { Err(Refusal::QueueFull) } else { Ok(()) }
     }
 
     /// Picks the key to transmit at `now_us`, and takes it out of its job.
@@ -190,11 +212,11 @@ impl<K> Scheduler<K> {
         if due_us > now_us {
             return Decision::Wait { until_us: due_us };
         }
-        let state = &mut self.lanes[usize::from(lane.number())];
+        let state = &self.lanes[usize::from(lane.number())];
         let toggle = state.toggle;
         // A lane with a job always has a key in it: `sent` removes a job with its last key.
-        let Some(job) = state.jobs.front_mut() else { return Decision::Idle };
-        let Some(key) = job.keys.pop_front() else { return Decision::Idle };
+        let Some(job) = self.jobs.front_mut(&state.jobs) else { return Decision::Idle };
+        let Some(key) = self.keys.pop_front(&mut job.keys) else { return Decision::Idle };
         self.in_flight = Some(lane);
         Decision::Send { lane, key, toggle }
     }
@@ -208,11 +230,16 @@ impl<K> Scheduler<K> {
         self.cursor = (lane.number() + 1) % Channel::COUNT;
         let state = &mut self.lanes[usize::from(lane.number())];
         state.toggle = state.toggle.flipped();
-        let job = state.jobs.front_mut()?;
+        let job = self.jobs.front_mut(&state.jobs)?;
         job.first_start_us.get_or_insert(start_us);
         state.gap_end_us = end_us + u64::from(gap_us);
         state.ready_us = state.gap_end_us + if job.cancelled { 0 } else { u64::from(job.key_delay_us) };
-        if job.keys.is_empty() || job.cancelled { state.jobs.pop_front().map(|job| job.finished(end_us)) } else { None }
+        if !job.keys.is_empty() && !job.cancelled {
+            return None;
+        }
+        let job = self.jobs.pop_front(&mut state.jobs)?;
+        let outcome = job.outcome(end_us);
+        Some(self.finished(job, outcome))
     }
 
     /// Reports that the key in flight could not be transmitted: returns its job, which ends here.
@@ -223,8 +250,8 @@ impl<K> Scheduler<K> {
         let state = &mut self.lanes[usize::from(lane.number())];
         state.gap_end_us = now_us;
         state.ready_us = now_us;
-        let job = state.jobs.pop_front()?;
-        Some(Finished { ticket: job.ticket, outcome: Outcome::Failed, unsent: job.keys })
+        let job = self.jobs.pop_front(&mut state.jobs)?;
+        Some(self.finished(job, Outcome::Failed))
     }
 
     /// Drops every job of `lane`, and returns how many that ended. The job of a key in flight on
@@ -234,25 +261,37 @@ impl<K> Scheduler<K> {
         let in_flight = self.in_flight == Some(lane);
         let state = &mut self.lanes[usize::from(lane.number())];
         state.ready_us = state.gap_end_us;
-        let jobs = &mut state.jobs;
+        let mut jobs = core::mem::take(&mut state.jobs);
         let mut kept = None;
         if in_flight {
-            kept = jobs.pop_front().map(|job| Job { cancelled: true, ..job });
+            kept = self.jobs.pop_front(&mut jobs).map(|job| Job { cancelled: true, ..job });
         }
         let mut ended = kept.iter().filter(|job| !job.keys.is_empty()).count();
-        while let Some(job) = jobs.pop_front() {
+        while let Some(job) = self.jobs.pop_front(&mut jobs) {
             ended += 1;
-            dropped(Finished { ticket: job.ticket, outcome: Outcome::Cancelled, unsent: job.keys });
+            dropped(self.finished(job, Outcome::Cancelled));
         }
-        // The deque was just emptied: there is room for the job kept.
-        kept.and_then(|job| jobs.push_back(job).ok());
+        if let Some(job) = kept {
+            // There is room: it was just taken out.
+            let _ = self.jobs.push_back(&mut self.lanes[usize::from(lane.number())].jobs, job);
+        }
         ended
+    }
+
+    /// The report of a job out of its lane; the keys it did not send leave the pool.
+    fn finished(&mut self, mut job: Job, outcome: Outcome) -> Finished<K> {
+        let mut unsent = Keys::new();
+        while let Some(key) = self.keys.pop_front(&mut job.keys) {
+            // A job had KEYS_MAX keys at most.
+            let _ = unsent.push_back(key);
+        }
+        Finished { ticket: job.ticket, outcome, unsent }
     }
 
     /// The lane due first, ties going round-robin from the cursor.
     fn first_due(&self) -> Option<(u64, Channel)> {
         let lanes = (0..Channel::COUNT).map(|i| (self.cursor + i) % Channel::COUNT);
-        let due = lanes.filter_map(|n| Some((self.lanes[usize::from(n)].due_us()?, n)));
+        let due = lanes.filter_map(|n| Some((self.lanes[usize::from(n)].due_us(&self.jobs)?, n)));
         // `min_by_key` keeps the first of equal keys: the round-robin order breaks ties.
         let (due_us, n) = due.min_by_key(|&(due_us, _)| due_us)?;
         Channel::try_from(n).ok().map(|lane| (due_us, lane))
@@ -374,16 +413,17 @@ mod tests {
     fn no_lane_starves() {
         // Every lane keeps sending, with different key lengths and no gap or delay: once due, a
         // lane waits at most for the key in flight and one key of every other lane.
+        const JOBS: usize = JOBS_MAX / 16;
         let mut sched = Scheduler::new();
         let length = |n: u8| 20_000 + u32::from(n) * 10_000;
         for n in 0..Channel::COUNT {
-            for _ in 0..JOBS_PER_LANE {
-                sched.submit(Ticket(0), ch(n), keys(n, 32, length(n), 0), 0, 0).unwrap();
+            for _ in 0..JOBS {
+                sched.submit(Ticket(0), ch(n), keys(n, 16, length(n), 0), 0, 0).unwrap();
             }
         }
         let (sent, finished, _) = run(&mut sched, 0);
-        assert_eq!(sent.len(), LANES * JOBS_PER_LANE * 32);
-        assert_eq!(finished.len(), LANES * JOBS_PER_LANE);
+        assert_eq!(sent.len(), LANES * JOBS * 16);
+        assert_eq!(finished.len(), LANES * JOBS);
         let longest = u64::from(length(Channel::COUNT - 1));
         for n in 0..Channel::COUNT {
             let starts: Vec<u64> = sent.iter().filter(|s| s.lane == n).map(|s| s.start_us).collect();
@@ -495,10 +535,46 @@ mod tests {
         for _ in 0..JOBS_PER_LANE {
             sched.submit(Ticket(0), ch(0), keys(0, 1, 1_000, 0), 0, 0).unwrap();
         }
-        assert!(!sched.has_room(ch(0)));
+        assert_eq!(sched.has_room(ch(0), 1), Err(Refusal::LaneFull));
         let refused = sched.submit(Ticket(0), ch(0), keys(0, 3, 1_000, 0), 0, 0).unwrap_err();
         assert_eq!((refused.reason, refused.keys.len()), (Refusal::LaneFull, 3));
-        assert!(sched.has_room(ch(1)));
+        assert_eq!(sched.has_room(ch(1), 1), Ok(()));
+    }
+
+    #[test]
+    fn a_few_lanes_can_use_the_whole_queue() {
+        let mut sched = Scheduler::new();
+        let busy = u8::try_from(JOBS_MAX / JOBS_PER_LANE).unwrap();
+        for n in 0..busy {
+            for _ in 0..JOBS_PER_LANE {
+                sched.submit(Ticket(n), ch(n), keys(n, 16, 1_000, 0), 0, 0).unwrap();
+            }
+        }
+        // Both the jobs and the keys are all taken.
+        assert_eq!((sched.jobs.room(), sched.keys.room()), (0, 0));
+        let refused = sched.submit(Ticket(9), ch(busy), keys(busy, 2, 1_000, 0), 0, 0).unwrap_err();
+        assert_eq!((refused.reason, refused.keys.len()), (Refusal::QueueFull, 2));
+
+        // A cancel makes room for any lane.
+        assert_eq!(cancel(&mut sched, ch(0)).0, JOBS_PER_LANE);
+        assert_eq!((sched.jobs.room(), sched.keys.room()), (JOBS_PER_LANE, JOBS_PER_LANE * 16));
+        sched.submit(Ticket(9), ch(busy), keys(busy, 2, 1_000, 0), 0, 0).unwrap();
+        let (sent, finished, _) = run(&mut sched, 0);
+        assert_eq!((sent.len(), finished.len()), (JOBS_PER_LANE * 16 * 3 + 2, JOBS_PER_LANE * 3 + 1));
+        assert_eq!((sched.jobs.room(), sched.keys.room()), (JOBS_MAX, QUEUED_KEYS_MAX));
+    }
+
+    #[test]
+    fn a_job_whose_keys_do_not_all_fit_is_refused_whole() {
+        let mut sched = Scheduler::new();
+        for n in 0..QUEUED_KEYS_MAX / KEYS_MAX - 1 {
+            sched.submit(Ticket(0), ch(n as u8 % 4), keys(0, 32, 1_000, 0), 0, 0).unwrap();
+        }
+        sched.submit(Ticket(0), ch(4), keys(4, 30, 1_000, 0), 0, 0).unwrap();
+        let refused = sched.submit(Ticket(0), ch(5), keys(5, 3, 1_000, 0), 0, 0).unwrap_err();
+        assert_eq!((refused.reason, refused.keys.len()), (Refusal::QueueFull, 3));
+        assert_eq!((sched.depth(ch(5)), sched.keys.room()), (0, 2));
+        assert!(sched.submit(Ticket(0), ch(5), keys(5, 2, 1_000, 0), 0, 0).is_ok());
     }
 
     #[test]

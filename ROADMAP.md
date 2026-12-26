@@ -303,21 +303,34 @@ Exit check: both boards answer over Wi-Fi, come back on their own after the acce
 
 ## Phase 10 — One connection per controller
 
-A program that drives the board all day should hold one connection, not open one per key: over Wi-Fi each costs a round trip and can fail on its own, and 22 HTTP workers take 96 KiB.
+A program that drives the board all day should hold one connection, not open one per key: over Wi-Fi each costs a round trip and can fail on its own, and 22 HTTP workers took 96 KiB.
 
-- [ ] A TCP port of its own, one JSON object per line in both directions. The board listens; the controller connects.
-  - Board, on connection: `hello` with its name, version, channels, whether it has receivers, and a number drawn at boot.
-  - Controller: `send` (`id`, channel, and the body of a send request), `cancel`, `outcome` (`id`), `ping`.
-  - Board: `accepted` or `refused` at once, then `sent`, `cancelled` or `failed` with the times of today's reply; `capture` for every key press; `pong`.
-- [ ] Jobs of all channels in flight on the one connection: a ticket per job, not one per client as in `arbiter::Client`.
-- [ ] Never send a key twice. A connection that drops leaves the controller not knowing whether a key went out, and repeating a power key undoes it. The board remembers the outcome of the last jobs by `id`: a `send` with a known `id` returns its outcome and transmits nothing; `outcome` asks for it. After a reboot the number in `hello` changes, and the memory is empty.
-- [ ] Jobs already accepted go on when the connection drops.
-- [ ] One controller at a time: a new connection takes the place of the old one, which after a radio drop may look alive for long. Silence for more than two pings closes it.
-- [ ] HTTP stays for `/status`, for `curl` and for the tools, with 3 workers instead of 22.
-- [ ] `tools/`: a client of the protocol, and a check that cuts the connection at every point of a job and counts the frames on the receivers.
-- [ ] The parsing and the bookkeeping go in `core/`, tested on the host, as for HTTP.
+- [x] The queue follows the channels in use, with nothing to configure (`core/src/list.rs`): 64 jobs and 1024 keys shared by all lanes, at most 16 jobs per lane, instead of 4 jobs of 32 keys set aside for each.
+  - A board cannot tell which channels have an emitter: the ULN2803A only sinks, and nothing comes back from its outputs.
+- [x] Raw frames in blocks of 64 durations, instead of 1 KiB each: 85 NEC keys with their ditto at once instead of 16.
+  - Found on the way: a raw key with `intro` or `repeat` given twice, or a request followed by something else, kept its frames in the pool until the next boot. Both are now refused and give them back.
+- [x] A TCP port of its own, 4747, one JSON object per line in both directions: see README.md, Control connection.
+- [x] Jobs of all channels in flight on the one connection: each has a ticket, its entry in the ledger (`core/src/ledger.rs`).
+- [x] Never send a key twice: the board remembers the last 96 jobs by `id`, those still queued included. After a reboot the `boot` number in `hello` changes, and the memory is empty.
+- [x] Jobs already accepted go on when the connection drops.
+- [x] One controller at a time: a new connection takes the place of the old one. 15 s of silence closes it.
+- [x] HTTP stays for `/status`, for `curl` and for the tools, with 4 workers: two `/events` subscribers, a send and `/status`.
+- [x] `tools/control.py`, a client; `tools/load.py` uses it; `tools/drops.py` cuts the connection at random and compares the board's frame counters with the jobs.
+- [x] The parsing and the bookkeeping are in `core/` (`control`, `ledger`, `queue`), tested on the host.
 
-Exit check: 16 channels busy over one connection; with the connection cut at random for an hour, every key is sent exactly once or reported as not sent.
+RAM left for the stack, before and after: 29 and 40 KiB on the full board, 23 and 53 with Wi-Fi, 60 and 67 on the mini. The Wi-Fi heap is now nearly all in `dram2`.
+
+On the boards:
+
+- [~] `tools/load.py` on the mini: 8 channels at once, all complete. Left: the full board, over Ethernet and Wi-Fi.
+- [~] `tools/drops.py` on the mini: 654 jobs and 42 cuts in 45 s, each sent once. Left: the full board, and an hour on each.
+- [ ] `tools/loopback.py`: the raw replay goes through the new pool.
+- [~] The heap over Wi-Fi under load, now that it is in other memory: at most 49 of 64 KiB on the mini, with three clients asking for `/status` without a pause and the control connection busy. Left: the full board.
+  - A round trip on the control connection takes 9 ms (p99 15) at -70 dBm, 12 (p99 23) under that load; once, in some 5000, a reply took over 3 s. Three clients without a pause find no free HTTP worker one time in eleven.
+- [~] A controller that goes silent is replaced by the next one, and dropped after 15 s if there is none: checked on the mini with a connection left open. Left: with the cable pulled.
+
+Exit check: every channel busy over one connection; with the connection cut at random for an hour, every key is sent exactly once or reported as not sent.
+Status: checked on the mini, not yet on the full board.
 
 ## Later
 

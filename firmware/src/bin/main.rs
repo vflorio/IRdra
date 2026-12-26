@@ -18,6 +18,8 @@
 //! - `http_worker`, [`HTTP_WORKERS`] of them: one TCP socket each, request bytes into
 //!   `api::serve`, its reply back out; a send request goes to the queue, and its worker waits for
 //!   the job to end;
+//! - `controller`, two of them: the connection of whoever drives the board, its lines to the queue
+//!   and the outcomes back;
 //! - `watchdog` and `pulse`: reboot the board if it hangs.
 
 #![no_std]
@@ -76,7 +78,7 @@ use irdra::settings::{Store, StoreError};
 use irdra::tx::{Transmitter, TxMemory};
 #[cfg(feature = "wifi")]
 use irdra::wifi::{self, link_status};
-use irdra::{Outputs, counters, mdns, watchdog};
+use irdra::{Outputs, control, counters, mdns, watchdog};
 use irdra_core::api::{self, Served};
 use irdra_core::board;
 #[cfg(not(feature = "mini"))]
@@ -84,6 +86,7 @@ use irdra_core::capture::Grouper;
 use irdra_core::console::{
     Command, CommandError, Edit, Line, LineEditor, NetChange, RECEIVER_COMMANDS, SEND_USAGE, loggable, parse_command,
 };
+use irdra_core::control::{Hello, LINE_MAX};
 use irdra_core::history::History;
 use irdra_core::http::{self, HttpError, Limits};
 use irdra_core::loopback::{self, Mismatch, Seen};
@@ -119,9 +122,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// A comment goes out on an event stream silent for this long. A client that does not acknowledge
 /// it within `HTTP_TIMEOUT` is dropped.
 const EVENTS_KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(15);
-/// TCP receive and transmit buffers of each worker's socket. On the full board the Wi-Fi driver takes
-/// half of them: a request or a reply over 512 bytes then costs one more round trip.
-const SOCKET_BUFFER: usize = if cfg!(feature = "wifi") && !cfg!(feature = "mini") { 512 } else { 1024 };
+/// TCP receive and transmit buffers of each worker's socket.
+const SOCKET_BUFFER: usize = 1024;
 /// Request buffer of each worker, for the head and the bodies that fit after it.
 const REQUEST_BUFFER: usize = 1024;
 /// The buffer for larger requests, shared: room for any raw key (two frames of 512 durations of up
@@ -132,8 +134,8 @@ const REQUEST_LIMITS: Limits = Limits { head: REQUEST_BUFFER, total: LARGE_REQUE
 const LARGE_REQUEST_WAIT: Duration = Duration::from_secs(5);
 /// Largest response, head and body.
 const RESPONSE_MAX: usize = 1024;
-/// Sockets in the stack: one per HTTP worker, plus DHCP and mDNS.
-const SOCKETS: usize = HTTP_WORKERS + 2;
+/// Sockets in the stack: one per HTTP worker, those for the controller, DHCP and mDNS.
+const SOCKETS: usize = HTTP_WORKERS + control::CONNECTIONS + 2;
 
 #[cfg(not(feature = "wifi"))]
 type NetDriver = BoardDriver<Ethernet<'static, Async, BoardPhy>>;
@@ -178,30 +180,33 @@ struct WorkerBuffers {
     response: [u8; RESPONSE_MAX],
 }
 
-/// The memory of the HTTP server.
-struct HttpMemory {
+/// The memory of the HTTP server and of the control connection.
+struct NetMemory {
     workers: [WorkerBuffers; HTTP_WORKERS],
     large_request: [u8; LARGE_REQUEST_BUFFER],
+    control: [control::Buffers; control::CONNECTIONS],
+    control_line: [u8; LINE_MAX],
 }
 
 type LargeRequestLock = Mutex<CriticalSectionRawMutex, &'static mut [u8; LARGE_REQUEST_BUFFER]>;
 static LARGE_REQUEST: StaticCell<LargeRequestLock> = StaticCell::new();
+static CONTROL_LINE: StaticCell<control::LineLock> = StaticCell::new();
 
-/// The HTTP buffers, 96 KiB with 22 workers, are in `dram2`, the RAM the bootloader leaves free once
+/// The network buffers, 37 KiB, are in `dram2`, the RAM the bootloader leaves free once
 /// the application runs, which keeps the main DRAM for the statics and the stack. That RAM is not
-/// initialised at boot: [`http_memory`] zeroes it.
+/// initialised at boot: [`net_memory`] zeroes it.
 #[esp_hal::ram(reclaimed)]
-static mut HTTP_MEMORY: MaybeUninit<HttpMemory> = MaybeUninit::uninit();
+static mut NET_MEMORY: MaybeUninit<NetMemory> = MaybeUninit::uninit();
 
-/// The HTTP buffers, zeroed; may be taken once.
-fn http_memory() -> &'static mut HttpMemory {
+/// The network buffers, zeroed; may be taken once.
+fn net_memory() -> &'static mut NetMemory {
     static TAKEN: AtomicBool = AtomicBool::new(false);
-    assert!(!TAKEN.swap(true, Ordering::Relaxed), "HTTP memory taken twice");
+    assert!(!TAKEN.swap(true, Ordering::Relaxed), "network memory taken twice");
     // SAFETY: taken once, as checked just above, so this is the only reference to the static. All
-    // zero bytes are a valid `HttpMemory`, which holds only byte arrays.
+    // zero bytes are a valid `NetMemory`, which holds only byte arrays.
     unsafe {
         // `MaybeUninit<T>` has the layout of `T`.
-        let memory = (&raw mut HTTP_MEMORY).cast::<HttpMemory>();
+        let memory = (&raw mut NET_MEMORY).cast::<NetMemory>();
         memory.write_bytes(0, 1);
         &mut *memory
     }
@@ -356,11 +361,16 @@ fn start_network(spawner: Spawner, driver: NetDriver, about: About, clients: [Cl
     spawner.spawn(net_runner(runner).expect("net runner task"));
     spawner.spawn(net_watch(stack).expect("net watch task"));
     spawner.spawn(mdns_responder(stack, about.identity, MDNS_BUFFERS.take()).expect("mDNS task"));
-    let HttpMemory { workers, large_request } = http_memory();
+    let NetMemory { workers, large_request, control, control_line } = net_memory();
     let large = &*LARGE_REQUEST.init(Mutex::new(large_request));
     for (client, buffers) in clients.into_iter().zip(workers) {
         let worker = Worker { board: Board { stack, about }, large, client };
         spawner.spawn(http_worker(worker, buffers).expect("HTTP worker task"));
+    }
+    let line = &*CONTROL_LINE.init(Mutex::new(control_line));
+    let greeting = Hello { name: about.identity.hostname.as_str(), version: VERSION, boot: rng.random() };
+    for (n, buffers) in control.iter_mut().enumerate() {
+        spawner.spawn(controller(n, stack, greeting, buffers, line).expect("control task"));
     }
 }
 
@@ -422,6 +432,17 @@ async fn wifi_station(controller: WifiController<'static>) -> ! {
 #[embassy_executor::task]
 async fn mdns_responder(stack: Stack, identity: &'static Identity, buffers: &'static mut mdns::Buffers) -> ! {
     mdns::run(stack, identity, HTTP_PORT, VERSION, buffers).await
+}
+
+#[embassy_executor::task(pool_size = control::CONNECTIONS)]
+async fn controller(
+    n: usize,
+    stack: Stack,
+    greeting: Hello<'static>,
+    buffers: &'static mut control::Buffers,
+    line: &'static control::LineLock,
+) -> ! {
+    control::run(n, stack, greeting, buffers, line).await
 }
 
 #[embassy_executor::task]

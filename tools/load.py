@@ -2,25 +2,28 @@
 """Loads the board with a sequence on every channel at once, and checks that all are sent whole.
 
 First the same sequence is sent alone on each channel, for its time without competition. Then all
-the channels send theirs together: every one must complete, none faster than when alone. One
-channel's LED must point at the receivers, so that its frames are checked too: every key sent on it
-must be seen, in order, decoded, with its repeats at the right period.
+the channels send theirs together, over one control connection: every one must complete, none faster
+than when alone. On a board with receivers, one channel's LED must point at them, so that its frames
+are checked too: every key sent on it must be seen, in order, decoded, with its repeats at the right
+period.
 """
 
 import argparse
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
+from control import Controller
 from irdra import Board, Error
 from loopback import CAPTURE_TIMEOUT_S, PROTOCOLS, notation, problems
 
-CHANNELS = 16
 # The board ends a press after 250 ms of silence: with less between keys, two would be one press.
 KEY_DELAY_MIN_MS = 300
 HOLD_MS = 300
-# Between two keys of a channel, with the other 15 sending keys of up to half a second.
+# Between two keys of a channel, with the others sending keys of up to half a second.
 LOADED_TIMEOUT_S = 10
+# For all the sequences together: 25 keys each, and as long again.
+ALL_TIMEOUT_S = 240
 # Times are rounded to the millisecond, and a key starts up to about half a millisecond late.
 TIMING_TOLERANCE_MS = 2
 
@@ -41,14 +44,6 @@ def sequence(channel, count):
 
 def body(keys):
     return [{"code": notation(protocol.name, fields), "holdMs": hold_ms} for protocol, fields, hold_ms in keys]
-
-
-def timed(board, channel, keys, delay_ms):
-    """Sends a sequence; returns the board's reply, or the error as a string."""
-    try:
-        return board.send(channel, *body(keys), key_delay_ms=delay_ms)
-    except Error as e:
-        return str(e)
 
 
 def seen(captures, keys):
@@ -78,45 +73,49 @@ def main():
         parser.error("1 to 25 keys, and a delay of 300 ms or more")
 
     board = Board(args.board)
-    sequences = [sequence(channel, args.keys) for channel in range(CHANNELS)]
     failed = 0
     try:
-        print(f"{board.status()['hostname']}, {args.keys} keys on each of {CHANNELS} channels")
+        status = board.status()
+        channels = len(status["queued"])
+        listening = status["board"] != "mini"
+        sequences = [sequence(channel, args.keys) for channel in range(channels)]
+        print(f"{status['hostname']}, {args.keys} keys on each of {channels} channels")
         # One sequence of each kind is enough: the length of a key does not depend on the channel.
         alone = []
         for channel in range(len(MIX)):
-            reply = timed(board, channel, sequences[channel], args.delay)
-            if isinstance(reply, str):
-                raise Error(reply)
+            reply = board.send(channel, *body(sequences[channel]), key_delay_ms=args.delay)
             alone.append(reply["durationMs"])
             print(f"channel {channel} alone: {reply['durationMs']} ms")
 
         time.sleep(1)
-        with board.captures() as captures, ThreadPoolExecutor(CHANNELS) as pool:
+        with board.captures() if listening else nullcontext() as captures, Controller(args.board) as controller:
             start = time.monotonic()
-            replies = [pool.submit(timed, board, c, sequences[c], args.delay) for c in range(CHANNELS)]
-            received = seen(captures, sequences[args.channel])
-            replies = [reply.result() for reply in replies]
+            # Unlike those of an earlier run, which the board remembers.
+            jobs = [f"load-{time.time_ns():x}-{channel}" for channel in range(channels)]
+            for channel, job in enumerate(jobs):
+                controller.send(job, channel, *body(sequences[channel]), key_delay_ms=args.delay)
+            ended = controller.wait(jobs, ALL_TIMEOUT_S)
             elapsed = time.monotonic() - start
+            # What came meanwhile is in the buffers of the connection.
+            received = seen(captures, sequences[args.channel]) if listening else []
 
-        for channel, reply in enumerate(replies):
+        for channel, job in enumerate(jobs):
+            kind, reply = ended.get(job, ("no outcome", {}))
             expected = alone[channel % len(MIX)]
             found = received if channel == args.channel else []
-            if isinstance(reply, str):
-                found = found + [reply]
-            elif not reply["ok"]:
-                found = found + [reply["error"]]
+            if kind != "sent":
+                found = found + [reply.get("error", kind)]
             elif reply["durationMs"] < expected - TIMING_TOLERANCE_MS:
                 found = found + [f"took {reply['durationMs']} ms, {expected} alone"]
             failed += bool(found)
-            times = "" if isinstance(reply, str) else f"waited {reply.get('waitMs')} ms, took {reply.get('durationMs')}"
+            times = f"waited {reply['waitMs']} ms, took {reply['durationMs']}" if kind == "sent" else ""
             print(f"{'FAIL' if found else 'ok  '} channel {channel}: {times}")
             for what in found:
                 print(f"       {what}")
         print(f"all done in {elapsed:.1f} s")
     except Error as e:
         sys.exit(f"error: {e}")
-    print(f"{CHANNELS - failed} passed, {failed} failed")
+    print(f"{channels - failed} passed, {failed} failed")
     sys.exit(1 if failed else 0)
 
 

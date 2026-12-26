@@ -6,6 +6,7 @@
 #![no_std]
 
 pub mod arbiter;
+pub mod control;
 pub mod counters;
 #[cfg(feature = "mini")]
 pub mod direct;

@@ -18,7 +18,7 @@ use crate::tx;
 const WAIT_STEP: Duration = Duration::from_millis(20);
 
 /// Clients subscribed to `/events` at once: each holds an HTTP worker for as long as it stays.
-const SUBSCRIBERS_MAX: usize = 3;
+const SUBSCRIBERS_MAX: usize = 2;
 
 /// The last presses, rendered.
 pub static LEARNED: Mutex<CriticalSectionRawMutex, History> = Mutex::new(History::new());

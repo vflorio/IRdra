@@ -114,14 +114,13 @@ impl Signal {
         carrier_cycles(source_hz, self.carrier_hz, self.duty_percent)
     }
 
-    /// Becomes a raw key, whose frames were validated as they were filled in.
-    pub(crate) fn set_raw(&mut self, carrier_hz: u32, intro: &Frame, repeat: Option<&Frame>, min_repeats: u8) {
+    /// Becomes a raw key without its frames: returns the intro and the repeat, both empty, to be
+    /// filled with [`Frame::append`]. A key with nothing to repeat leaves the second empty.
+    pub(crate) fn start_raw(&mut self, carrier_hz: u32, min_repeats: u8) -> (&mut Frame, &mut Frame) {
         self.set(carrier_hz, min_repeats);
-        self.intro.copy_from(&intro.durations, intro.gap_us);
-        match repeat {
-            Some(repeat) => self.repeat.copy_from(&repeat.durations, repeat.gap_us),
-            None => self.repeat.copy_from(&[], 0),
-        }
+        self.intro.copy_from(&[], 0);
+        self.repeat.copy_from(&[], 0);
+        (&mut self.intro, &mut self.repeat)
     }
 
     fn set(&mut self, carrier_hz: u32, min_repeats: u8) {
@@ -144,13 +143,13 @@ impl Signal {
             .contains(&raw.carrier_hz)
             .then_some(raw.carrier_hz)
             .ok_or(RawError::Carrier(raw.carrier_hz))?;
-        let intro = raw_frame(Part::Intro, raw.intro)?;
-        let repeat = raw.repeat.map(|r| raw_frame(Part::Repeat, r)).transpose()?;
-        if repeat.is_none() && raw.min_repeats > 0 {
+        let mut signal = Self::EMPTY;
+        let (intro, repeat) = signal.start_raw(carrier_hz, raw.min_repeats);
+        raw_frame(Part::Intro, raw.intro, intro)?;
+        raw.repeat.map(|durations| raw_frame(Part::Repeat, durations, repeat)).transpose()?;
+        if raw.repeat.is_none() && raw.min_repeats > 0 {
             return Err(RawError::MinRepeatsWithoutRepeat);
         }
-        let mut signal = Self::EMPTY;
-        signal.set_raw(carrier_hz, &intro, repeat.as_ref(), raw.min_repeats);
         Ok(signal)
     }
 }
@@ -228,12 +227,15 @@ impl fmt::Display for RawError {
 }
 
 /// Validates one raw frame: the last duration is the gap, the others alternate mark and space.
-fn raw_frame(part: Part, durations: &[u32]) -> Result<Frame, RawError> {
-    let mut frame = Frame::EMPTY;
-    let mut filler = frame.raw_filler(part);
-    durations.iter().try_for_each(|&us| filler.push(us))?;
-    filler.finish()?;
-    Ok(frame)
+fn raw_frame(part: Part, durations: &[u32], frame: &mut Frame) -> Result<(), RawError> {
+    let mut check = RawCheck::new(part);
+    for &us in durations {
+        if let Some(duration) = check.push(us)? {
+            frame.append(&[duration]);
+        }
+    }
+    frame.set_gap(check.finish()?);
+    Ok(())
 }
 
 impl Frame {
@@ -247,57 +249,63 @@ impl Frame {
         self.gap_us = gap_us;
     }
 
-    /// Clears the frame, to fill it again from raw durations, one at a time.
-    pub(crate) fn raw_filler(&mut self, part: Part) -> RawFiller<'_> {
-        self.durations.clear();
-        self.gap_us = 0;
-        RawFiller { frame: self, part, pending: None }
+    /// Adds durations at the end. At most [`FRAME_MAX`] in all: the rest would be left out.
+    pub(crate) fn append(&mut self, durations: &[u16]) {
+        let room = FRAME_MAX - self.durations.len();
+        self.durations.extend(durations.iter().copied().take(room));
+    }
+
+    pub(crate) fn set_gap(&mut self, gap_us: u32) {
+        self.gap_us = gap_us;
     }
 }
 
-/// Fills a frame from raw durations as they come (a JSON array being parsed), validating each:
-/// every value but the last is a mark or a space, and the last is the gap, so each value is held
-/// back until the next one arrives.
-pub(crate) struct RawFiller<'a> {
-    frame: &'a mut Frame,
+/// Validates a raw frame as its durations come (a JSON array being parsed): every value but the last
+/// is a mark or a space, and the last is the gap, so each value is held back until the next one
+/// arrives.
+pub(crate) struct RawCheck {
     part: Part,
+    /// Marks and spaces so far.
+    len: usize,
     pending: Option<u32>,
 }
 
-impl RawFiller<'_> {
-    pub fn push(&mut self, us: u32) -> Result<(), RawError> {
-        if let Some(previous) = self.pending.replace(us) {
-            let (part, index) = (self.part, self.frame.durations.len());
-            // The gap is the last of at most FRAME_MAX durations.
-            if index + 1 >= FRAME_MAX {
-                return Err(RawError::TooLong(part));
-            }
-            let (limit, too_long) = if index % 2 == 0 {
-                (MARK_MAX_US, RawError::MarkTooLong { part, index })
-            } else {
-                (SPACE_MAX_US, RawError::SpaceTooLong { part, index })
-            };
-            let duration = match previous {
-                0 => Err(RawError::ZeroDuration { part, index }),
-                // The limits are below u16::MAX: the conversion cannot fail once they hold.
-                us if us <= limit => u16::try_from(us).map_err(|_| too_long),
-                _ => Err(too_long),
-            }?;
-            self.frame.durations.push(duration).map_err(|_| RawError::TooLong(part))?;
-        }
-        Ok(())
+impl RawCheck {
+    pub fn new(part: Part) -> Self {
+        Self { part, len: 0, pending: None }
     }
 
-    /// Takes the last value as the gap.
-    pub fn finish(self) -> Result<(), RawError> {
-        let part = self.part;
-        let gap_us = self.pending.filter(|_| self.frame.durations.len() % 2 == 1);
-        let gap_us = gap_us.ok_or(RawError::NotMarkSpacePairs(part))?;
-        if gap_us == 0 {
-            return Err(RawError::ZeroDuration { part, index: self.frame.durations.len() });
+    /// Takes the next value, and returns the one before it: the next duration of the frame.
+    pub fn push(&mut self, us: u32) -> Result<Option<u16>, RawError> {
+        let Some(previous) = self.pending.replace(us) else { return Ok(None) };
+        let (part, index) = (self.part, self.len);
+        // The gap is the last of at most FRAME_MAX durations.
+        if index + 1 >= FRAME_MAX {
+            return Err(RawError::TooLong(part));
         }
-        self.frame.gap_us = gap_us;
-        Ok(())
+        let (limit, too_long) = if index % 2 == 0 {
+            (MARK_MAX_US, RawError::MarkTooLong { part, index })
+        } else {
+            (SPACE_MAX_US, RawError::SpaceTooLong { part, index })
+        };
+        let duration = match previous {
+            0 => Err(RawError::ZeroDuration { part, index }),
+            // The limits are below u16::MAX: the conversion cannot fail once they hold.
+            us if us <= limit => u16::try_from(us).map_err(|_| too_long),
+            _ => Err(too_long),
+        }?;
+        self.len += 1;
+        Ok(Some(duration))
+    }
+
+    /// Returns the last value, the gap.
+    pub fn finish(self) -> Result<u32, RawError> {
+        let Self { part, len, pending } = self;
+        match pending.filter(|_| len % 2 == 1) {
+            None => Err(RawError::NotMarkSpacePairs(part)),
+            Some(0) => Err(RawError::ZeroDuration { part, index: len }),
+            Some(gap_us) => Ok(gap_us),
+        }
     }
 }
 
@@ -490,7 +498,9 @@ mod tests {
         assert_eq!((signal.carrier_hz(), signal.min_repeats()), (38_400, 2));
         Encoded { repeat: None, ..ditto }.copy_into(&mut signal);
         assert_eq!(signal.repeat(), Some(signal.intro()));
-        signal.set_raw(36_000, &frame(&[560], 1), None, 0);
+        let (intro, _) = signal.start_raw(36_000, 0);
+        intro.append(&[560]);
+        intro.set_gap(1);
         assert_eq!(signal, Signal::from_raw(&Raw { carrier_hz: 36_000, ..raw(&[560, 1], None, 0) }).unwrap());
         assert_eq!(signal.repeat(), None);
     }

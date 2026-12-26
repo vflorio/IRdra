@@ -1,6 +1,15 @@
 //! Formatting into fixed-size buffers.
 
-use core::fmt;
+use core::fmt::{self, Write as _};
+
+pub(crate) type Text<const N: usize> = heapless::String<N>;
+
+/// Formats `value` into a fixed-size string; `N` must hold its longest form.
+pub(crate) fn text<const N: usize>(value: impl fmt::Display) -> Text<N> {
+    let mut s = Text::new();
+    let _ = write!(s, "{value}");
+    s
+}
 
 /// A `fmt::Write` over a byte slice that fails, instead of truncating, when the slice is full.
 pub(crate) struct SliceWriter<'a> {

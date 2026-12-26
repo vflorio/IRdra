@@ -21,12 +21,11 @@ use log::{error, info, warn};
 
 use crate::counters::LINK_DROPS;
 
-/// The heap, in two pieces: what the HTTP buffers leave of `dram2`, and the rest in the main DRAM,
-/// where the Ethernet DMA buffers would be.
+/// The heap, in two pieces: what the network buffers leave of `dram2`, and the rest in the main DRAM.
 ///
 /// The driver takes 45 KiB as it starts, 4 to 9 more under load.
-const HEAP_DRAM2: usize = if cfg!(feature = "mini") { 40 * 1024 } else { 34 * 1024 };
-const HEAP_DRAM: usize = if cfg!(feature = "mini") { 24 * 1024 } else { 28 * 1024 };
+const HEAP_DRAM2: usize = 58 * 1024;
+const HEAP_DRAM: usize = 6 * 1024;
 
 /// Frames the driver may hold at once in each direction, on the heap. Its default, 32, is more than
 /// the heap has room for.

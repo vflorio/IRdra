@@ -3,7 +3,7 @@
 //! The firmware feeds `serve` the bytes received on a connection, does what it returns, and writes
 //! back the reply rendered here; it knows nothing of routes or JSON.
 
-use core::fmt::{Display, Write};
+use core::fmt::Write;
 
 use serde::Serialize;
 
@@ -15,7 +15,7 @@ use crate::net::{Duplex, Ipv4Config, LinkStatus};
 use crate::sched::{LANES, Outcome};
 use crate::send::SendError;
 use crate::status::{BoardStatus, Counters};
-use crate::text::SliceWriter;
+use crate::text::{SliceWriter, Text, text};
 
 /// Largest JSON body the board produces, captures aside: `/status`, with every counter at its longest.
 pub const BODY_MAX: usize = 864;
@@ -324,15 +324,6 @@ struct CancelBody {
 struct ErrorBody<'a> {
     ok: bool,
     error: &'a str,
-}
-
-type Text<const N: usize> = heapless::String<N>;
-
-/// Formats `value` into a fixed-size string; `N` must hold its longest form.
-fn text<const N: usize>(value: impl Display) -> Text<N> {
-    let mut s = Text::new();
-    let _ = write!(s, "{value}");
-    s
 }
 
 /// The body of `GET /status`.
@@ -706,7 +697,7 @@ mod tests {
     #[test]
     fn a_capture_replays_as_a_raw_key() {
         use crate::capture::{Burst, Grouper};
-        use crate::key::{RAW_SLOTS, RawPool, Source};
+        use crate::key::{RAW_BLOCKS, RawPool, Source};
         use crate::{Code, Toggle, encode};
 
         let nec = encode(&"nec1:4:8".parse::<Code>().unwrap(), Toggle::default()).unwrap();
@@ -741,7 +732,7 @@ mod tests {
         let replayed = key.signal(Toggle::default(), &pool).unwrap();
         assert_eq!((replayed.intro(), replayed.repeat()), (nec.intro(), nec.repeat()));
         key.release(&mut pool);
-        assert_eq!(pool.free_slots(), RAW_SLOTS);
+        assert_eq!(pool.free_blocks(), RAW_BLOCKS);
     }
 
     #[test]

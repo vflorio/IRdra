@@ -33,7 +33,6 @@ One firmware, built for either of two boards. What follows describes the full on
 | Transmitter pin | GPIO4 (SIG) | CH0–CH7 on GPIO 23, 22, 21, 19, 18, 17, 16, 4 |
 | Receivers | TSOP38238 and TSMP98000 | none: `/learn` and `/events` answer `404` |
 | Network | Ethernet, or Wi-Fi if built with `--features wifi` | Wi-Fi |
-| HTTP connections at once | 22; 18 over Wi-Fi | 12 |
 | Build | default | `--features mini` |
 
 Codes learned on the full board work on the mini as they are.
@@ -78,12 +77,16 @@ core/       irdra-core: no_std, no hardware, tested on the host with `cargo test
   sched       scheduling policy: lanes, arbitration, toggle state (pure, time passed in)
   history     the last key presses as JSON, for the readers of /learn and /events
   loopback    the bench loopback check: what to send, and how what comes back may differ
+  control     the lines of the control connection: parsed, rendered, cut out of the bytes received
+  ledger      how the last jobs of the control connection ended, by id
+  list        lists that share one fixed pool of entries: the jobs of a lane, the keys of a job
   key         queued keys, and the pool holding the frames of raw keys
   send        the send request, parsed straight into keys and pool frames
   queue       the scheduler and the pool together: from a request to a job, to its outcome
   api         routes, JSON request and response types (serde-json-core), `serve`: request bytes → reply
 firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol knowledge
   arbiter     the task that owns the transmitter: queued jobs in, outcomes back to who waits
+  control     the control connection: lines in, replies, outcomes and captures out
   mux         CD74HC4067 select lines (full board)
   direct      one GPIO per channel, through the GPIO matrix (mini)
   tx          RMT transmitter: frames out, carrier, timing between frames
@@ -99,6 +102,8 @@ firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol know
   console     serial bench console
 tools/      host scripts, Python standard library only
   irdra       client of the HTTP API, for the other tools
+  control     client of the control connection, for the other tools
+  drops       cuts the control connection at random: every key sent exactly once
   loopback    the loopback check from a host, with more codes and the timings
   load        a sequence on every channel at once: all sent, none cut short
   learn       learns a remote, key by key, into a JSON map
@@ -124,6 +129,7 @@ Everything that can be tested without a chip lives in `core/`; `firmware/` only 
 
 - **net**: runs the embassy-net stack (DHCP by default) and a fixed pool of HTTP worker tasks, one socket each.
 - **http workers**: parse a request into `core::api` types, validate it completely, then hand a job to the scheduler and await its completion signal.
+- **control**: two sockets, one serving the controller and one listening for the next; passes its lines to the same scheduler and tells it how each job ended.
 - **scheduler**: owns the transmitter and the mux; the only task that touches them. It runs in an interrupt, as the receiver's task does, over all the others, so that a frame starts on time while a long request is being parsed.
 - **learner**: owns the receivers; turns raw captures into reports and publishes them to the waiting `/learn` requests and `/events` subscribers.
 - **console**: the serial bench console, which calls the same entry points as the HTTP API.
@@ -162,6 +168,7 @@ Toggle-bit protocols (RC5, RC6) keep their toggle **per channel**: it flips at e
 ### Transmit path and scheduler
 
 Each channel has a **lane**: a FIFO of jobs, where a job is one request's keys and `keyDelayMs`.
+Jobs and keys are in pools that all lanes share: a board with four channels in use gives them the room of the others, with nothing to configure, and the limit per lane keeps one channel from taking it all.
 A lane runs one job at a time and its keys in order. Lanes are independent: a slow sequence on one channel never blocks another channel's queue, only shares the transmitter with it.
 
 The **arbiter** owns the transmitter. In a loop it:
@@ -234,7 +241,7 @@ Replies:
 - `200 {"id", "ok": true, "waitMs", "durationMs"}`: transmitted. `waitMs` is the time spent waiting for the transmitter, `durationMs` the time from the first frame to the end of the last.
 - `400`: malformed or invalid request (unknown protocol, field out of range, raw frame too long). Nothing was queued. The error names the key and the duration at fault, as in `keys[2]: raw: intro[4]: mark longer than 20000 us`.
 - `413`: the request is over 8 KiB, head included. `431`: its head alone is over 1 KiB.
-- `503`: the lane or the raw pool is full, or the buffer for requests over 1 KiB is taken by another for more than 5 s. Nothing was queued; retry later.
+- `503`: the lane, the queue all lanes share or the raw pool is full, or the buffer for requests over 1 KiB is taken by another for more than 5 s. Nothing was queued; retry later.
 - `200 {"ok": false, "error": "cancelled"}`: the job was cancelled before it completed.
 
 `POST /channels/{n}/cancel` replies `200 {"ok": true, "cancelled": n}`, the number of jobs it ended.
@@ -273,6 +280,34 @@ One subscriber too many gets `503`.
 
 A client that sends nothing for 5 s while its request is incomplete is disconnected.
 
+### Control connection
+
+A program that drives the board all day holds one TCP connection, on port 4747, instead of opening one for every request: jobs for all the channels are in flight on it together.
+Both sides send JSON objects, one per line. The board speaks first:
+
+```json
+{"hello":{"board":"mini","name":"irdra-123459","version":"0.1.0+b64f177","channels":8,"receivers":false,"boot":2774612291}}
+```
+
+| Controller | Board |
+| --- | --- |
+| `{"send":{"id":"a1","channel":3,"keys":[…],"keyDelayMs":250}}` | at once `{"accepted":{"id":"a1"}}`, or `{"refused":{"id":"a1","error":"…","retry":true}}` |
+| | then `{"sent":{"id":"a1","waitMs":5,"durationMs":67}}`, `{"cancelled":{"id":"a1"}}` or `{"failed":{"id":"a1"}}` |
+| `{"cancel":{"channel":3}}` | `{"cancel":{"channel":3,"jobs":2}}`, the jobs ended |
+| `{"outcome":{"id":"a1"}}` | how it ended, as above; `accepted` if it has not yet; `{"unknown":{"id":"a1"}}` if the board does not remember it |
+| `{"ping":{}}` | `{"pong":{}}` |
+| | `{"capture":{"seq":12,"press":{…}}}` for every key press, as `/events` sends it |
+
+- `keys` and `keyDelayMs` are those of a send request. `id` and `channel` are required; the `id` is up to 32 plain characters, never used before. Put it first, so that a refusal can name it.
+- **A job is never sent twice.** A `send` with an `id` the board remembers transmits nothing, and is answered with how that job stands. After a drop, connect again and repeat every `send` without an outcome.
+- The board forgets when it restarts, and `boot` in its `hello` is then another number. What became of the jobs without an outcome cannot be known: do not repeat a power key blindly.
+- A `refused` job is not remembered. `retry` says whether the same line may work later (a queue is full) or never will. A line that cannot be understood is refused too, with `id` `null` if it was not read.
+- Jobs accepted go on when the connection drops, and are told on the next one if they ended meanwhile. An outcome may have been lost with the connection, and one may be told twice.
+- One controller at a time: a new connection takes the place of the old one. Send a `ping` every 5 s; after 15 s of silence the board closes the connection.
+- A line is at most 8 KiB; a longer one closes the connection.
+
+`tools/control.py` is a client in Python.
+
 ### Limits
 
 Initial sizes, to be tuned once memory use is measured:
@@ -280,12 +315,16 @@ Initial sizes, to be tuned once memory use is measured:
 | Limit | Value |
 | --- | --- |
 | keys per request | 32 |
-| jobs per lane, the running one included | 4 |
-| size of a request, head included | 8 KiB, enough for any raw key; over 1 KiB, one at a time is received |
+| jobs queued at once, all lanes, the running ones included | 64 |
+| keys queued at once, all lanes | 1024 |
+| jobs per lane, the running one included | 16 |
+| size of an HTTP request, head included | 8 KiB, enough for any raw key; over 1 KiB, one at a time is received |
 | durations per raw frame | 512 (the RMT memory of a channel) |
-| raw frames held at once, all lanes | 32 |
-| concurrent HTTP connections | 22 (16 waiting senders, status, learning and events, and two to spare); over Wi-Fi 18, and 12 on the mini, since the radio's driver needs the memory. One too many is refused, and may retry |
-| `/events` subscribers | 3 (each holds a connection while it stays) |
+| raw frames held at once, all lanes | 255 blocks of 64 durations: 85 NEC keys with their ditto, or 31 of the longest frames |
+| concurrent HTTP connections | 4. One too many is refused, and may retry |
+| control connections | 1: a new one takes the place of the old |
+| jobs of the control connection remembered by `id` | 96, those still queued included |
+| `/events` subscribers | 2 (each holds a connection while it stays) |
 | longest mark in a raw frame | 20 ms, to keep the LEDs out of continuous drive |
 
 ### Testing
@@ -297,6 +336,7 @@ Initial sizes, to be tuned once memory use is measured:
 
 Rust, bare metal on [esp-hal](https://github.com/esp-rs/esp-hal), in [firmware/](firmware/).
 It joins the network, over DHCP unless [set otherwise](#network-settings), answers `GET /status`, transmits keys and captures them: `POST /channels/{n}/send` queues a request's keys on channel `n` and replies when they are out, `POST /channels/{n}/cancel` drops them, `POST /learn` replies with the next key press the receivers see, and `GET /events` streams all of them.
+A controller does the same over [one connection that stays open](#control-connection).
 Requests for different channels share the transmitter key by key. A client that disconnects before its reply does not cancel its job.
 
 ```sh
@@ -443,4 +483,13 @@ tools/load.py <board address>                # 10 keys on each channel, about a 
 tools/load.py <board address> -c 5 -d 1000   # channel 5's LED at the receivers, 1 s between keys
 ```
 
-It sends a sequence alone on a few channels, then one on all 16 at once: every one must complete, and none faster than it would alone. With a channel's LED at the receivers, as for the loopback check, every key of that channel must also come back whole and in order.
+It sends a sequence alone on a few channels, then one on every channel at once, over the control connection: every one must complete, and none faster than it would alone. With a channel's LED at the receivers, as for the loopback check, every key of that channel must also come back whole and in order.
+
+### Drop check
+
+```sh
+tools/drops.py <board address>             # 45 s
+tools/drops.py <board address> -t 3600     # an hour
+```
+
+It cuts the control connection at random while it sends keys, repeats the jobs without an outcome, and compares the frames the board counted with the jobs: every key must have gone out exactly once. It needs no LED, and nothing else may use the board meanwhile.
