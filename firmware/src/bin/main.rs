@@ -259,10 +259,10 @@ fn boot(spawner: Spawner, p: Peripherals) {
     let out = OutputConfig::default();
     #[cfg(not(feature = "mini"))]
     let outputs = Outputs::new(
-        Output::new(p.GPIO33, Level::Low, out), // S0
-        Output::new(p.GPIO32, Level::Low, out), // S1
+        Output::new(p.GPIO13, Level::Low, out), // S0
+        Output::new(p.GPIO15, Level::Low, out), // S1
         Output::new(p.GPIO16, Level::Low, out), // S2
-        Output::new(p.GPIO13, Level::Low, out), // S3
+        Output::new(p.GPIO32, Level::Low, out), // S3
     );
     #[cfg(feature = "mini")]
     let outputs = Outputs::new([
@@ -278,9 +278,9 @@ fn boot(spawner: Spawner, p: Peripherals) {
     // The RMT on the ESP32 runs from its 80 MHz source clock, divided per channel.
     let rmt = Rmt::new(p.RMT, Rate::from_mhz(80)).expect("RMT clock").into_async();
     let source_hz = rmt.frequency().as_hz();
-    // SIG (GPIO4) is low when idle; R0 pulls it low until then. On the mini the outputs have the pins.
+    // SIG (GPIO33) is low when idle; R0 pulls it low until then. On the mini the outputs have the pins.
     #[cfg(not(feature = "mini"))]
-    let wire = |rmt: irdra::tx::RmtChannel| rmt.with_pin(p.GPIO4);
+    let wire = |rmt: irdra::tx::RmtChannel| rmt.with_pin(p.GPIO33);
     #[cfg(feature = "mini")]
     let wire = core::convert::identity;
     let tx = Transmitter::new(rmt.channel0, wire, outputs, source_hz, TX_MEMORY.take()).expect("RMT channel 0");
@@ -293,10 +293,10 @@ fn boot(spawner: Spawner, p: Peripherals) {
 
     #[cfg(not(feature = "mini"))]
     {
-        // The TSOP's envelope (GPIO5) on RMT channel 4, whose 4 memory blocks follow the transmitter's;
+        // The TSOP's envelope (GPIO36) on RMT channel 4, whose 4 memory blocks follow the transmitter's;
         // the TSMP98000's carrier pulses (GPIO14) on PCNT unit 0.
         let pcnt = Pcnt::new(p.PCNT);
-        let receiver = Receiver::new(rmt.channel4, p.GPIO5, pcnt.unit0, p.GPIO14, source_hz, RX_PULSES.take())
+        let receiver = Receiver::new(rmt.channel4, p.GPIO36, pcnt.unit0, p.GPIO14, source_hz, RX_PULSES.take())
             .expect("RMT channel 4");
         rx::init_buffers();
         ir_spawner.spawn(receive(receiver).expect("receiver task"));

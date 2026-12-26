@@ -6,7 +6,7 @@ use irdra_core::Channel;
 /// The four select lines S0..S3 of the CD74HC4067.
 ///
 /// The mux EN pin is tied to GND on the board, so the selected output is always connected to SIG.
-/// The four lines are not written at the same instant (GPIO32/33 and GPIO13/16 sit in different
+/// The four lines are not written at the same instant (GPIO32 and GPIO13/15/16 sit in different
 /// GPIO banks), so other channels show up for a few nanoseconds while switching: only change
 /// channel while SIG is low.
 pub struct Mux<'d> {

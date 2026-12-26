@@ -111,7 +111,7 @@ fn main() -> ! {
     let delay = Delay::new();
 
     // Keep the IR pulse line low: this probe must not light any LED.
-    let _sig = Output::new(p.GPIO4, Level::Low, OutputConfig::default());
+    let _sig = Output::new(p.GPIO33, Level::Low, OutputConfig::default());
 
     info!("IRdra PHY probe");
     let power = Output::new(p.GPIO12, Level::Low, OutputConfig::default());

@@ -1,4 +1,4 @@
-//! The receivers: the TSOP38238's envelope on GPIO5, recorded by RMT channel 4, and the
+//! The receivers: the TSOP38238's envelope on GPIO36, recorded by RMT channel 4, and the
 //! TSMP98000's carrier pulses on GPIO14, counted by PCNT unit 0.
 //!
 //! The RMT records one burst at a time, at 1 µs, until 15 ms pass without an edge. The receiver

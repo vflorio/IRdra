@@ -1,6 +1,6 @@
 # IRdra
 
-An ESP32-POE-ISO emits the modulated IR pulse on GPIO4 and picks the channel with four select bits.
+An ESP32-POE-ISO emits the modulated IR pulse on GPIO33 and picks the channel with four select bits.
 A CD74HC4067 mux routes the pulse to one of 16 outputs; two ULN2803A sink the current of the IR LED on that channel.
 Two receivers capture codes from the original remotes.
 
@@ -16,10 +16,10 @@ It also learns: point a remote at the receivers, press a key, and the board repo
 
 ### Constraints that shape the design
 
-- **One transmitter, sixteen outputs.** There is a single pulse line (GPIO4 → mux SIG): only one channel can emit at a time.
+- **One transmitter, sixteen outputs.** There is a single pulse line (GPIO33 → mux SIG): only one channel can emit at a time.
   Requests for different channels are accepted in parallel but transmitted one frame-group at a time, so the firmware's core is a scheduler, not just a queue.
 - **Never switch channel while SIG is high.** The four select lines are not written at the same instant; switching mid-pulse would leak a few nanoseconds of carrier onto other channels. The scheduler switches only between frames, with the transmitter idle low.
-- **No LED lights up at boot.** Before the firmware drives GPIO4, R0 (10 kΩ) holds SIG low, whatever channel the floating or pulled-up select lines happen to pick; the ULN2803A inputs of the unselected channels float and stay off.
+- **No LED lights up at boot.** Before the firmware drives GPIO33, R0 (10 kΩ) holds SIG low, whatever channel the floating or pulled-up select lines happen to pick; the ULN2803A inputs of the unselected channels float and stay off.
 - **Bare metal, no heap** but the one the Wi-Fi driver needs for itself. Rust on esp-hal with the embassy async executor. Every buffer has a fixed size, so the limits below are hard limits and requests over them are refused up front, never half-executed.
 
 ### Boards
@@ -30,7 +30,7 @@ One firmware, built for either of two boards. What follows describes the full on
 | --- | --- | --- |
 | Module | ESP32-POE-ISO | ESP32 DevKit V1, 30 pins |
 | Channels | 16, through a CD74HC4067 and two ULN2803A | 8, each on its own GPIO, through one ULN2803A |
-| Transmitter pin | GPIO4 (SIG) | CH0–CH7 on GPIO 23, 22, 21, 19, 18, 17, 16, 4 |
+| Transmitter pin | GPIO33 (SIG) | CH0–CH7 on GPIO 23, 22, 21, 19, 18, 17, 16, 4 |
 | Receivers | TSOP38238 and TSMP98000 | none: `/learn` and `/events` answer `404` |
 | Network | Ethernet, or Wi-Fi if built with `--features wifi` | Wi-Fi |
 | Build | default | `--features mini` |
@@ -41,18 +41,21 @@ Codes learned on the full board work on the mini as they are.
 
 | Resource | Use |
 | --- | --- |
-| GPIO4, RMT TX channel (4 memory blocks) | IR pulse with hardware carrier modulation, idle low |
-| GPIO33 / GPIO32 / GPIO16 / GPIO13 | mux select S0 / S1 / S2 / S3 |
-| GPIO5, RMT RX channel (4 memory blocks) | TSOP38238: demodulated envelope (marks and spaces) |
+| GPIO33, RMT TX channel (4 memory blocks) | IR pulse with hardware carrier modulation, idle low |
+| GPIO13 / GPIO15 / GPIO16 / GPIO32 | mux select S0 / S1 / S2 / S3 |
+| GPI36, RMT RX channel (4 memory blocks) | TSOP38238: demodulated envelope (marks and spaces) |
 | GPIO14, PCNT unit | TSMP98000: carrier pulses, to measure the carrier frequency |
 | EMAC (RMII) + LAN8710A PHY | Ethernet; 50 MHz RMII clock out on GPIO17, PHY power on GPIO12, MDC GPIO23, MDIO GPIO18, PHY address 0 |
 | UART0 (USB) | logs and the bench console |
 
 The board is revision N1 with the ESP32-WROOM-32E module ([schematic](datasheet/ESP32-POE-ISO-schema-rev-N1.pdf)).
-GPIO16 is only routed on the WROOM variant: on the WROVER variant it is taken by the PSRAM and the RMII clock moves to GPIO0.
+GPIO16 is only routed on the WROOM variant: on the WROVER variant it is taken by the PSRAM, the RMII clock moves to GPIO0, and R42 joins the EXT2 pin of GPIO16 to GPIO33, which would tie S2 to SIG. Use the WROOM variant only.
 
-Pull-ups already on the Olimex board, harmless for this use: 2.2 kΩ on GPIO13 and GPIO16 (UEXT I2C), so at reset the mux selects a channel from 12 up, with SIG held low; 10 kΩ on GPIO5 (UEXT SPI CS), in parallel with the TSOP's internal 30 kΩ.
-GPIO14 also reaches the microSD slot through 10 Ω: keep the slot empty.
+The pins are picked so that the wires leave the EXT2 header without crossing.
+Pull-ups already on the Olimex board, harmless for this use: 2.2 kΩ on GPIO13 and GPIO16 (UEXT I2C) and 10 kΩ on GPIO15 (microSD CMD, also a strapping pin), so at reset S0, S1 and S2 are high and the mux selects channel 7 or 15, with SIG held low; 10 kΩ on GPI36 (UEXT RXD), in parallel with the TSOP's internal 30 kΩ.
+The TSMP98000 stays on GPIO14, which has no pull-up, only 10 Ω to the microSD clock: on GPIO13 the 2.2 kΩ would ask it to sink about 2.2 mA, against the 0.5 mA its low level is specified at.
+GPI36 is input only. An ESP32 erratum (GPIO-3.11) pulls it low for about 80 ns when the SAR ADCs power on: the receiver's 3 µs glitch filter drops that.
+GPIO14 and GPIO15 also reach the microSD slot: keep the slot empty.
 
 The PHY must be powered **after** the RMII clock is running: its nRST is only pulled up, so it leaves reset as soon as GPIO12 powers it, and without a clock at that moment it never answers on MDIO.
 
@@ -117,12 +120,12 @@ Everything that can be tested without a chip lives in `core/`; `firmware/` only 
 ```
                 ┌──────────────┐  jobs   ┌───────────────┐  frames  ┌────────┐
  HTTP ─────────►│ http workers │────────►│   scheduler   │─────────►│ RMT TX │──► mux ──► CH0..CH15
-                │  (N sockets) │◄────────│ 16 lanes +    │◄─────────│ GPIO4  │
+                │  (N sockets) │◄────────│ 16 lanes +    │◄─────────│ GPIO33 │
                 └──────────────┘  done   │ arbiter       │  sent    └────────┘
                        ▲                 └───────────────┘
                        │ captures
                 ┌──────┴───────┐         ┌────────┐  ┌──────────┐
-                │   learner    │◄────────│ RMT RX │◄─│ TSOP     │ GPIO5
+                │   learner    │◄────────│ RMT RX │◄─│ TSOP     │ GPI36
                 │ decode/group │◄────────│ PCNT   │◄─│ TSMP     │ GPIO14
                 └──────────────┘         └────────┘  └──────────┘
 ```
@@ -192,7 +195,7 @@ A key is never cut mid-frame. Cancelling a lane drops its queued jobs and stops 
 
 The two receivers complement each other:
 
-- **TSOP38238** (GPIO5) outputs the demodulated envelope. The RMT receiver records it at 1 µs resolution in bursts that end after 15.1 ms of silence (no protocol's gap), and is re-armed at once. A burst is usually one frame; where the gap between frames is shorter (RCA's is 7.4 ms), the learner splits it at every space of 6 ms or more, longer than any space inside a frame of the known protocols.
+- **TSOP38238** (GPI36) outputs the demodulated envelope. The RMT receiver records it at 1 µs resolution in bursts that end after 15.1 ms of silence (no protocol's gap), and is re-armed at once. A burst is usually one frame; where the gap between frames is shorter (RCA's is 7.4 ms), the learner splits it at every space of 6 ms or more, longer than any space inside a frame of the known protocols.
   It is tuned to 38 kHz and still works, with reduced range, from about 30 to 56 kHz.
 - **TSMP98000** (GPIO14) outputs one pulse per carrier cycle, 30–60 kHz. A PCNT unit counts the pulses of each frame; the count divided by the total mark time from the envelope gives the carrier frequency.
   The carrier is what tells apart protocols with identical timings, such as `rca` (58 kHz) and `rca38`.
