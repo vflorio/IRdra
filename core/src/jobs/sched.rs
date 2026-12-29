@@ -21,8 +21,8 @@
 //! so that whatever they hold (a raw pool slot) can be released.
 
 use crate::channel::Channel;
-use crate::encode::Toggle;
-use crate::list::{List, Pool};
+use crate::ir::encode::Toggle;
+use crate::jobs::list::{List, Pool};
 
 pub const LANES: usize = Channel::COUNT as usize;
 /// Jobs held at once, all lanes together.

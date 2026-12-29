@@ -4,8 +4,8 @@
 //! power key again undoes it. So the board remembers: a job whose `id` is here is never queued
 //! again, and its controller can ask how it ended. The memory is empty after a boot.
 
-use crate::sched::{JOBS_MAX, Outcome};
-use crate::send::Id;
+use crate::jobs::sched::{JOBS_MAX, Outcome};
+use crate::jobs::send::Id;
 
 /// Jobs remembered, those still queued included: at least 32 of those that are over.
 pub const REMEMBERED: usize = JOBS_MAX + 32;

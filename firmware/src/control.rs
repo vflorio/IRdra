@@ -1,6 +1,6 @@
 //! The control connection: a controller keeps it open, sends jobs for every channel over it, and is
-//! told how each ended. What the lines say, and all the deciding, is in `irdra_core::control` and
-//! `irdra_core::queue`.
+//! told how each ended. What the lines say, and all the deciding, is in `irdra_core::jobs::control` and
+//! `irdra_core::jobs::queue`.
 //!
 //! The board serves one controller at a time, and the last to connect wins: after a radio drop the
 //! old connection may look alive for long. So there are two sockets, one serving and one listening.
@@ -13,7 +13,7 @@ use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use irdra_core::board;
-use irdra_core::control::{CAPTURE_END, Hello, LINE_MAX, Lines, REPLY_MAX, capture_start, hello, line_too_long};
+use irdra_core::jobs::control::{CAPTURE_END, Hello, LINE_MAX, Lines, REPLY_MAX, capture_start, hello, line_too_long};
 use log::{info, warn};
 
 use crate::arbiter;

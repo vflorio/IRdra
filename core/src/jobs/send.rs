@@ -16,10 +16,10 @@ use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json_core::de::Deserializer;
 
 use crate::channel::InvalidChannel;
-use crate::code::{Code, CodeError};
-use crate::key::{Filled, HOLD_MAX_MS, KEY_DELAY_MAX_MS, Key, RAW_BLOCKS, RawKey, RawPool, Slot, Source};
-use crate::sched::{KEYS_MAX, Keys};
-use crate::signal::{CARRIER_MAX_HZ, CARRIER_MIN_HZ, Part, RawError};
+use crate::ir::code::{Code, CodeError};
+use crate::ir::signal::{CARRIER_MAX_HZ, CARRIER_MIN_HZ, Part, RawError};
+use crate::jobs::key::{Filled, HOLD_MAX_MS, KEY_DELAY_MAX_MS, Key, RAW_BLOCKS, RawKey, RawPool, Slot, Source};
+use crate::jobs::sched::{KEYS_MAX, Keys};
 
 /// Longest `id`.
 pub const ID_MAX: usize = 32;
@@ -390,8 +390,8 @@ impl<'de> Visitor<'de> for FrameSeed<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::Toggle;
-    use crate::key::RawKey;
+    use crate::ir::encode::Toggle;
+    use crate::jobs::key::RawKey;
 
     fn release(job: SendJob, pool: &mut RawPool) {
         job.keys.into_iter().for_each(|key| key.release(pool));

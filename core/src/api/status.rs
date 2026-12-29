@@ -1,7 +1,7 @@
 //! A snapshot of the board's state, as `/status` and the console report it.
 
+use crate::jobs::sched::LANES;
 use crate::net::{Identity, Ipv4Config, LinkStatus};
-use crate::sched::LANES;
 
 /// What the board knows about itself at one instant. The firmware gathers it; everything that
 /// formats or reports it is pure.

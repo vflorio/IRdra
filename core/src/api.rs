@@ -2,19 +2,27 @@
 //!
 //! The firmware feeds `serve` the bytes received on a connection, does what it returns, and writes
 //! back the reply rendered here; it knows nothing of routes or JSON.
+//!
+//! Its submodules are the rest of what the board says to the outside: the HTTP parser, the key
+//! presses for `/learn` and `/events`, the `/status` snapshot, and the serial console.
+
+pub mod console;
+pub mod history;
+pub mod http;
+pub mod status;
 
 use core::fmt::Write;
 
 use serde::Serialize;
 
+use crate::api::http::{HttpError, Limits, Method, Parsed, Request, Response, Status};
+use crate::api::status::{BoardStatus, Counters};
 use crate::board;
-use crate::capture::{CapturedFrame, RepeatKind, Report};
 use crate::channel::Channel;
-use crate::http::{self, HttpError, Limits, Method, Parsed, Request, Response, Status};
+use crate::ir::capture::{CapturedFrame, RepeatKind, Report};
+use crate::jobs::sched::{LANES, Outcome};
+use crate::jobs::send::SendError;
 use crate::net::{Duplex, Ipv4Config, LinkStatus};
-use crate::sched::{LANES, Outcome};
-use crate::send::SendError;
-use crate::status::{BoardStatus, Counters};
 use crate::text::{SliceWriter, Text, text};
 
 /// Largest JSON body the board produces, captures aside: `/status`, with every counter at its longest.
@@ -85,7 +93,7 @@ pub enum Served<'a> {
     Abort,
     /// Reply with [`reply_status`].
     Status,
-    /// Queue `body` on `lane` with [`crate::queue::Queue::accept`], and reply with [`reply_sent`]
+    /// Queue `body` on `lane` with [`crate::jobs::queue::Queue::accept`], and reply with [`reply_sent`]
     /// once it is done, or [`reply_send_error`] at once.
     Send { lane: Channel, body: &'a [u8] },
     /// Cancel the lane's jobs and reply with [`reply_cancelled`].
@@ -423,8 +431,8 @@ mod tests {
     use core::net::Ipv4Addr;
 
     use super::*;
+    use crate::api::status::ResetReason;
     use crate::net::{Identity, MacAddress, Speed};
-    use crate::status::ResetReason;
 
     const LIMITS: Limits = Limits { head: 1024, total: 2048 };
 
@@ -517,7 +525,7 @@ mod tests {
             last_reset: ResetReason::StuckTask,
             link: LinkStatus::Wifi { signal_dbm: -100 },
             // Escaped, each takes two characters.
-            ssid: Some(&"\"".repeat(crate::wifi::SSID_MAX)),
+            ssid: Some(&"\"".repeat(crate::net::wifi::SSID_MAX)),
             ipv4: Some(Ipv4Config { address: far, prefix_len: 24, gateway: Some(far) }),
             counters: Counters {
                 frames_sent: [u32::MAX; LANES],
@@ -696,8 +704,8 @@ mod tests {
 
     #[test]
     fn a_capture_replays_as_a_raw_key() {
-        use crate::capture::{Burst, Grouper};
-        use crate::key::{RAW_BLOCKS, RawPool, Source};
+        use crate::ir::capture::{Burst, Grouper};
+        use crate::jobs::key::{RAW_BLOCKS, RawPool, Source};
         use crate::{Code, Toggle, encode};
 
         let nec = encode(&"nec1:4:8".parse::<Code>().unwrap(), Toggle::default()).unwrap();
@@ -726,7 +734,8 @@ mod tests {
         // The raw member, sent back as a key, gives the frames that were captured.
         let raw = &json[json.find(r#""raw":"#).unwrap() + 6..json.len() - 1];
         let mut pool = RawPool::new();
-        let job = crate::send::parse_send(format!(r#"{{"keys":[{{"raw":{raw}}}]}}"#).as_bytes(), &mut pool).unwrap();
+        let job =
+            crate::jobs::send::parse_send(format!(r#"{{"keys":[{{"raw":{raw}}}]}}"#).as_bytes(), &mut pool).unwrap();
         let key = job.keys.into_iter().next().unwrap();
         assert!(matches!(key.source, Source::Raw(_)));
         let replayed = key.signal(Toggle::default(), &pool).unwrap();
@@ -737,7 +746,7 @@ mod tests {
 
     #[test]
     fn the_largest_capture_fits() {
-        use crate::capture::{Burst, Grouper};
+        use crate::ir::capture::{Burst, Grouper};
         let frame: Vec<u16> = (0..511).map(|i| if i % 2 == 0 { 30_000 } else { 5_999 }).collect();
         let mut grouper = Grouper::new();
         let _ = grouper.push(&Burst { start_us: 0, durations: &frame, carrier_pulses: 0 });

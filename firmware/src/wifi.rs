@@ -16,7 +16,7 @@ use esp_radio::wifi::{
     WifiController, WifiError,
 };
 use irdra_core::net::LinkStatus;
-use irdra_core::wifi::{Backoff, WifiNetwork};
+use irdra_core::net::wifi::{Backoff, WifiNetwork};
 use log::{error, info, warn};
 
 use crate::counters::LINK_DROPS;

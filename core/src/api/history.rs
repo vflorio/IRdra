@@ -4,10 +4,10 @@
 //! has seen, then copies its JSON out in pieces, so it never holds the history while it writes to
 //! a socket. Keeping more than one press lets a reader finish with one while the next arrives.
 
+use crate::api::http::HttpError;
 use crate::api::{CAPTURE_JSON_MAX, capture_json};
-use crate::capture::Report;
-use crate::http::HttpError;
-use crate::loopback::Seen;
+use crate::ir::capture::Report;
+use crate::ir::loopback::Seen;
 
 /// Presses held. Two presses are at least 250 ms apart, so a reader can fall behind by more than
 /// that before it loses one.
@@ -82,7 +82,7 @@ impl Default for History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capture::{Burst, Grouper};
+    use crate::ir::capture::{Burst, Grouper};
     use crate::{Code, Toggle, encode};
 
     /// Records a short press of `code`.

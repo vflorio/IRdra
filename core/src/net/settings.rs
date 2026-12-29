@@ -3,8 +3,8 @@
 use core::fmt;
 use core::net::Ipv4Addr;
 
+use crate::net::wifi::{SSID_MAX, WifiNetwork};
 use crate::net::{Hostname, Ipv4Config};
-use crate::wifi::{SSID_MAX, WifiNetwork};
 
 /// Where the board's IPv4 address comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

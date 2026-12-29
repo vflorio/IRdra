@@ -2,7 +2,7 @@
 //!
 //! The HTTP workers and the console queue jobs with their [`Client`] and wait for them to end; the
 //! arbiter takes the next key the scheduler picks, transmits it, and tells the client whose job it
-//! ends. All the deciding is in `irdra_core::queue`.
+//! ends. All the deciding is in `irdra_core::jobs::queue`.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -11,9 +11,9 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
-use irdra_core::queue::{CONTROL_TICKETS, Ended, Queue};
-use irdra_core::sched::{Decision, LANES, Outcome, Ticket};
-use irdra_core::send::{Id, SendError};
+use irdra_core::jobs::queue::{CONTROL_TICKETS, Ended, Queue};
+use irdra_core::jobs::sched::{Decision, LANES, Outcome, Ticket};
+use irdra_core::jobs::send::{Id, SendError};
 use irdra_core::{Channel, Code};
 use log::error;
 

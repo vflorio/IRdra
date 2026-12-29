@@ -6,8 +6,8 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::semaphore::{GreedySemaphore, Semaphore, SemaphoreReleaser};
 use embassy_time::{Duration, Instant, Timer};
-use irdra_core::capture::{Burst, Grouper, Press, RepeatKind, Report};
-use irdra_core::history::History;
+use irdra_core::api::history::History;
+use irdra_core::ir::capture::{Burst, Grouper, Press, RepeatKind, Report};
 use log::{info, warn};
 
 use crate::counters::{CAPTURES, UNDECODED};

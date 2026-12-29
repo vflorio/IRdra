@@ -8,8 +8,8 @@
 //! Everything here is pure: time comes in as microsecond timestamps, so the whole policy is tested
 //! on the host.
 
-use crate::decode::{Decoded, Received, decode};
-use crate::signal::{CARRIER_MAX_HZ, CARRIER_MIN_HZ, Durations};
+use crate::ir::decode::{Decoded, Received, decode};
+use crate::ir::signal::{CARRIER_MAX_HZ, CARRIER_MIN_HZ, Durations};
 
 /// Silence that ends a key press.
 pub const PRESS_SILENCE_US: u64 = 250_000;
@@ -388,10 +388,10 @@ impl Transmissions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::code::Code;
-    use crate::decode::decode;
-    use crate::encode::{Toggle, encode};
-    use crate::signal::Signal;
+    use crate::ir::code::Code;
+    use crate::ir::decode::decode;
+    use crate::ir::encode::{Toggle, encode};
+    use crate::ir::signal::Signal;
 
     /// Plays a signal as a receiver would see it: the intro and `repeats` repeat frames from
     /// `start_us`, each mark `excess_us` longer and each space as much shorter, one burst per

@@ -18,7 +18,7 @@ use esp_hal::gpio::interconnect::PeripheralInput;
 use esp_hal::pcnt::channel::EdgeMode;
 use esp_hal::pcnt::unit::Unit;
 use esp_hal::rmt::{self, ConfigError, PulseCode, Rx, RxChannelConfig, RxChannelCreator};
-use irdra_core::signal::{Durations, FRAME_MAX};
+use irdra_core::ir::signal::{Durations, FRAME_MAX};
 
 /// RMT entries of the longest burst: 4 blocks of 64. The ESP32 cannot refill while receiving,
 /// so a longer burst is an error, and dropped.

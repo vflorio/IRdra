@@ -81,7 +81,7 @@ Status: done, checked on the board by IP (`.local` came with mDNS in phase 7).
   - How: frame timing is given either as a fixed gap after the last mark or as a fixed period from the start of the frame (the `^108m` of NEC); both are turned into the trailing gap when the frame is built.
   - Encoders build frames with a `FrameBuilder` in IRP units: same-kind durations merge (biphase), a trailing space joins the gap, and an extent can start inside the frame (JVC). Its errors are encoder bugs, returned as `FrameError` instead of panicking on the board.
   - Duty is a percentage, 33 by default. A `Signal` is about 2.1 KiB (two 1 KiB frames): phase 3 keeps signals in statics, not on task stacks.
-- [x] Encoders, with the field layout and timings in a doc comment on each, written in IRP notation (`core/src/encode.rs`):
+- [x] Encoders, with the field layout and timings in a doc comment on each, written in IRP notation (`core/src/ir/encode.rs`):
   - [x] `nec1`, `nec2` (repeats the full frame instead of the ditto), `necx1`, `necx2` (8-unit lead-in);
   - [x] `rc5`, `rc6` mode 0, with the toggle passed in by the caller;
   - [x] `sony12`, `sony15`, `sony20` (three frames at a 45 ms period: `min_repeats = 2`);
@@ -130,7 +130,7 @@ Status: NEC works on a TV, short; held keys and the other protocol families wait
   - Validated with the channel 0 LED at about 15 cm from the receivers, read and cleared per burst: 36 kHz +0.04 %, 38 kHz −1.0 to −1.3 %, 40 kHz −1.0 %. Within 2 % without correction, so `MARK_EXCESS_US` stays 0 and no second RMT channel is needed for 36–40 kHz.
   - At 48, 56 and 58 kHz the TSOP38238 does not follow: its output breaks into marks of tens of microseconds, so neither the frame nor the carrier comes out. See the open question on 56–58 kHz remotes.
 - [x] `capture` in `core/`: group frames into a key press (ends after 250 ms of silence); split intro and repeats; recognise a ditto (a short frame that differs from the intro) versus full-frame repeats.
-  - Done (`core/src/capture.rs`). A `Grouper` takes each burst with its start time and carrier pulse count, and ends a `Press` when a later burst or a `poll` finds 250 ms of silence (`deadline_us` says when to poll). The press keeps the intro, the first repeat frame, the number of repeats and the measured gaps; frames of fewer than two marks are dropped as noise, and a later frame unlike the first repeat marks the press `irregular`.
+  - Done (`core/src/ir/capture.rs`). A `Grouper` takes each burst with its start time and carrier pulse count, and ends a `Press` when a later burst or a `poll` finds 250 ms of silence (`deadline_us` says when to poll). The press keeps the intro, the first repeat frame, the number of repeats and the measured gaps; frames of fewer than two marks are dropped as noise, and a later frame unlike the first repeat marks the press `irregular`.
   - A press is about 2 KiB: the grouper keeps the one it ended and lends it out (`push` and `poll` return `Option<&Press>`, `ended()` gives it again), so the firmware never copies a press onto a stack.
   - Gaps not measured are filled in: 50 ms after a lone frame; after a single repeat, the gap that keeps the intro's period (exact for NEC dittos).
   - Carrier: pulses over the total mark time, with the receiver's mark excess as a parameter, since the TSOP marks are longer than the real ones. Meanwhile the decoder's `rca`/`rca38` threshold is at 45 kHz, so that the low error cannot flip it.
@@ -157,7 +157,7 @@ This is what makes the board useful for completing key maps, so it comes before 
   - How: measure the protocol's unit from the lead-in or from the shortest durations, then classify each mark and space as a multiple of it; biphase protocols (RC5, RC6) are decoded on the half-bit grid.
   - Disambiguation that timings alone cannot do: carrier (`rca` against `rca38`), lead-in length (`nec1` against `necx2`), repeat kind (`nec1` dittos against `nec2` full frames), bit count (Sony 12, 15 and 20).
   - Report the toggle bit for RC5 and RC6.
-  - Done (`core/src/decode.rs`). Each frame is measured for two things: the unit (the remote's clock, within ±25 % of nominal) and the receiver's mark excess (marks longer and spaces shorter by the same time, as the TSOP does, up to 200 µs). Both are solved on the lead-in and the short durations, then refined on every duration of up to four units until stable. So the capture of phase 4 does not need to correct the TSOP.
+  - Done (`core/src/ir/decode.rs`). Each frame is measured for two things: the unit (the remote's clock, within ±25 % of nominal) and the receiver's mark excess (marks longer and spaces shorter by the same time, as the TSOP does, up to 200 µs). Both are solved on the lead-in and the short durations, then refined on every duration of up to four units until stable. So the capture of phase 4 does not need to correct the TSOP.
   - Lead-ins within ±25 %, other durations within 0.45 units of a whole number of units. The NECx1 ditto is too short to measure: it is read on the intro's grid.
   - A short press gives no repeat frame: it decodes as `nec1` or `necx2`, the common variants; `nec2` and `necx1` need the key held. Without a carrier measurement, RCA decodes as `rca`.
 - [x] Property tests: for every protocol and a spread of field values, `decode(encode(code))` gives `code` back, also with each duration randomly stretched or shortened by up to 20 %.
@@ -188,18 +188,18 @@ Status: done. A remote was learned with `tools/learn.py` and its map replayed on
 
 - [x] `sched` in `core/`, pure: 16 lanes, each a bounded FIFO of jobs; a `next(now) -> Decision` function returning which lane transmits next, or how long to wait; per-lane toggle state; completion and cancel bookkeeping.
   - How: the firmware task calls it in a loop, performs the decision with `tx` and `mux`, then reports back the frame end times. All the policy is tested on the host with a simulated clock.
-  - Done (`core/src/sched.rs`). `Scheduler<K>` is generic over the key, so the firmware decides what a key holds (a `Code` and `holdMs`, or raw pool slots). `next(now)` answers `Send { lane, key, toggle }`, `Wait { until }`, `Idle`, or `Busy` while a key is in flight; `sent(end, gap)` reports the key done and returns its job when that job is over.
+  - Done (`core/src/jobs/sched.rs`). `Scheduler<K>` is generic over the key, so the firmware decides what a key holds (a `Code` and `holdMs`, or raw pool slots). `next(now)` answers `Send { lane, key, toggle }`, `Wait { until }`, `Idle`, or `Busy` while a key is in flight; `sent(end, gap)` reports the key done and returns its job when that job is over.
   - Keys move out of the scheduler when sent, and come back in `Finished.unsent` or `Refused.keys` when cancelled or refused, so raw pool slots can always be released.
   - A job reports `Sent { wait_us, duration_us }` (the `waitMs` and `durationMs` of the reply) or `Cancelled`. Size: 16 × 4 jobs × 32 keys, about 32 KiB with 16-byte keys. It goes in a static.
 - [x] Policy tests: earliest due key first, ties round-robin; a key holds the transmitter for all its frames; the trailing gap and `keyDelayMs` are given to other lanes; no lane starves when every other lane keeps sending; cancel never cuts a key.
   - After a cancel, the next job of the lane waits for the last key's gap, not for the key delay of the job cancelled.
   - Also: a lone job is timed exactly (key, gap and delay back to back); toggles flip per key and per lane, and carry over to the lane's next job; a cancel between two keys ends the job at once.
 - [x] Raw pool: 32 frame slots shared by all lanes, allocated when a request is accepted and freed when its key is about to be sent; a request that does not fit gets `503` before anything is queued.
-  - Done (`core/src/key.rs`, `core/src/send.rs`). The parser validates each raw duration as it reads it, straight into a pool slot, so a 512-duration frame is never held on the stack. It records every slot it takes and gives them all back if the request is refused at any point.
+  - Done (`core/src/jobs/key.rs`, `core/src/jobs/send.rs`). The parser validates each raw duration as it reads it, straight into a pool slot, so a 512-duration frame is never held on the stack. It records every slot it takes and gives them all back if the request is refused at any point.
   - Slots are not `Clone` and are released by value (`Key::release`), so a slot cannot be released twice. The pool is about 33 KiB and goes in a static, behind the same lock as the scheduler.
   - Request buffer: 1 KiB per worker, plus one of 8 KiB shared by all, for the raw keys that need it (the largest, as captured, is 6.6 KiB). A request moves to it once its head gives its size, and holds it only until its body is parsed, 10 s at most; another one waits up to 5 s, then gets `503`.
 - [x] Firmware: the arbiter task, the job completion signal back to the HTTP workers, `POST /channels/{n}/cancel`, per-lane queue depth in `/status`.
-  - Done (`firmware/src/arbiter.rs` over `core/src/queue.rs`, which puts the scheduler and the pool behind one lock). Each HTTP worker and the console is a `Client`, with one job at a time and a signal for its end; the ticket of a job is its client's number.
+  - Done (`firmware/src/arbiter.rs` over `core/src/jobs/queue.rs`, which puts the scheduler and the pool behind one lock). Each HTTP worker and the console is a `Client`, with one job at a time and a signal for its end; the ticket of a job is its client's number.
   - The arbiter runs on an interrupt executor. On the executor of the other tasks, requests with raw keys arriving during a held key delayed a repeat by up to 5.9 ms; from the interrupt, by 0.26 ms at most.
   - The receiver's task runs there too, and its idle threshold goes from 15.0 to 15.1 ms. A phase 4 bug found here: Sony codes whose gap is 15.0 ms (`sony20` with six bits set) lost two presses in three, the next frame starting while the RMT was being re-armed. `tools/loopback.py` now always sends codes with the gaps nearest to the threshold.
   - `duringTx` looks at the last 16 keys sent, not only at the last: under load, other channels send between the end of a press and its report.
@@ -229,9 +229,9 @@ Status: built. Alone, one NEC key takes 67 ms, 2 s of hold 1956 ms, and three ke
   - Spare sockets, tried first, made no difference once the frames came in small batches.
 - [x] Counters in `/status`: frames sent per channel, captures, decode failures, refused requests, link drops, last reset reason.
 - [x] Network configuration stored in flash (`esp-storage`): static address or DHCP, hostname; set from the console.
-  - Done (`core/src/settings.rs`, `firmware/src/settings.rs`): one record with a CRC in the first sector of the `nvs` partition, applied at the next boot. A record that cannot be read means DHCP and the default hostname.
+  - Done (`core/src/net/settings.rs`, `firmware/src/settings.rs`): one record with a CRC in the first sector of the `nvs` partition, applied at the next boot. A record that cannot be read means DHCP and the default hostname.
 - [x] mDNS announcement of `irdra-XXXXXX.local` and an `_irdra._tcp` service, so hosts find boards without a DHCP reservation.
-  - Done (`core/src/mdns.rs`, `firmware/src/mdns.rs`), without probing for name conflicts. Checked with Avahi: the name resolves and the service is listed with its address, port and version.
+  - Done (`core/src/net/mdns.rs`, `firmware/src/mdns.rs`), without probing for name conflicts. Checked with Avahi: the name resolves and the service is listed with its address, port and version.
 - [x] Version from `git describe` embedded at build time and reported by `/status` and the console banner.
 
 Found on the way: encoding a code took 12 KiB of stack in the arbiter's interrupt, on top of whatever task it interrupted, because signals of 2 KiB were passed by value. Encoders now build short frames, copied into the transmitter's signal in place.
@@ -282,7 +282,7 @@ The biggest unknown is RAM, so a spike comes first, on whichever board is at han
 - [x] Credentials in flash, next to the address: `net wifi <ssid> <password>` on the console, `net wifi forget`. Neither `net` nor `/status` nor the log ever shows the password: a line about Wi-Fi that does not parse is not quoted in the log either.
   - Version 2 of the settings record; version 1 is still read. Console lines are up to 128 characters, and words with spaces go in double quotes.
 - [x] DHCP after a reconnection: `discover_timeout` down from 10 s to 2. The address comes 4 s after joining, instead of 12.
-- [x] Reconnection: forever, after 1, 2, 4, 8, then 10 s, without a reboot (`core/src/wifi.rs`). Power saving off, or replies wait for the next beacon.
+- [x] Reconnection: forever, after 1, 2, 4, 8, then 10 s, without a reboot (`core/src/net/wifi.rs`). Power saving off, or replies wait for the next beacon.
   - Checked by making the driver leave the network: joined again after 1 s, with an address at once if it is fixed, after 5 s with DHCP. With a network that does not exist, the console and the rest go on.
   - [ ] Checked with the access point itself off and on.
 - [x] Link state in `/status` for Wi-Fi: `ssid`, `signalDbm`, `linkDrops`. The network task checks in with the watchdog each time it looks at the link, once a second at least, whatever the driver.
@@ -305,12 +305,12 @@ Exit check: both boards answer over Wi-Fi, come back on their own after the acce
 
 A program that drives the board all day should hold one connection, not open one per key: over Wi-Fi each costs a round trip and can fail on its own, and 22 HTTP workers took 96 KiB.
 
-- [x] The queue follows the channels in use, with nothing to configure (`core/src/list.rs`): 64 jobs and 1024 keys shared by all lanes, at most 16 jobs per lane, instead of 4 jobs of 32 keys set aside for each.
+- [x] The queue follows the channels in use, with nothing to configure (`core/src/jobs/list.rs`): 64 jobs and 1024 keys shared by all lanes, at most 16 jobs per lane, instead of 4 jobs of 32 keys set aside for each.
   - A board cannot tell which channels have an emitter: the ULN2803A only sinks, and nothing comes back from its outputs.
 - [x] Raw frames in blocks of 64 durations, instead of 1 KiB each: 85 NEC keys with their ditto at once instead of 16.
   - Found on the way: a raw key with `intro` or `repeat` given twice, or a request followed by something else, kept its frames in the pool until the next boot. Both are now refused and give them back.
 - [x] A TCP port of its own, 4747, one JSON object per line in both directions: see README.md, Control connection.
-- [x] Jobs of all channels in flight on the one connection: each has a ticket, its entry in the ledger (`core/src/ledger.rs`).
+- [x] Jobs of all channels in flight on the one connection: each has a ticket, its entry in the ledger (`core/src/jobs/ledger.rs`).
 - [x] Never send a key twice: the board remembers the last 96 jobs by `id`, those still queued included. After a reboot the `boot` number in `hello` changes, and the memory is empty.
 - [x] Jobs already accepted go on when the connection drops.
 - [x] One controller at a time: a new connection takes the place of the old one. 15 s of silence closes it.

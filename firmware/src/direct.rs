@@ -2,7 +2,7 @@
 
 use esp_hal::gpio::{Output, OutputSignal};
 use irdra_core::Channel;
-use irdra_core::sched::LANES;
+use irdra_core::jobs::sched::LANES;
 
 /// The output of RMT channel 0, the transmitter's.
 const SIG: OutputSignal = OutputSignal::RMT_SIG_0;

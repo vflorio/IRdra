@@ -1,4 +1,11 @@
 //! Network identity and state of the board: MAC address, hostname, link, IPv4 address.
+//!
+//! Its submodules: the Wi-Fi network the board joins, the settings kept in flash, and the mDNS
+//! answers that let hosts find the board by name.
+
+pub mod mdns;
+pub mod settings;
+pub mod wifi;
 
 use core::fmt::{self, Write};
 use core::net::Ipv4Addr;

@@ -3,8 +3,8 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use irdra_core::Channel;
-use irdra_core::sched::LANES;
-use irdra_core::status::Counters;
+use irdra_core::api::status::Counters;
+use irdra_core::jobs::sched::LANES;
 
 pub struct Counter(AtomicU32);
 

@@ -8,8 +8,8 @@
 //! {"ping":{}}
 //! ```
 //!
-//! [`crate::queue::Queue::control`] does what a line asks and gives the line to reply;
-//! [`crate::queue::Queue::tell`] gives a line for each job that ended. Here are the lines
+//! [`crate::jobs::queue::Queue::control`] does what a line asks and gives the line to reply;
+//! [`crate::jobs::queue::Queue::tell`] gives a line for each job that ended. Here are the lines
 //! themselves: parsed, rendered, and cut out of the bytes received.
 
 use core::fmt;
@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::board;
 use crate::channel::Channel;
-use crate::key::RawPool;
-use crate::sched::Outcome;
-use crate::send::{Ctx, Id, JobSeed, SendError, SendJob, parse_into};
+use crate::jobs::key::RawPool;
+use crate::jobs::sched::Outcome;
+use crate::jobs::send::{Ctx, Id, JobSeed, SendError, SendJob, parse_into};
 
 /// The longest line of a controller, its end included: any raw key fits.
 pub const LINE_MAX: usize = 8 * 1024;
@@ -256,10 +256,10 @@ impl<'a> Lines<'a> {
 mod tests {
     use super::*;
     use crate::channel::InvalidChannel;
-    use crate::key::RAW_BLOCKS;
-    use crate::queue::Queue;
-    use crate::sched::{Decision, JOBS_PER_LANE, Ticket};
-    use crate::signal::Signal;
+    use crate::ir::signal::Signal;
+    use crate::jobs::key::RAW_BLOCKS;
+    use crate::jobs::queue::Queue;
+    use crate::jobs::sched::{Decision, JOBS_PER_LANE, Ticket};
 
     /// The board's end of the connection, without the transmitter.
     #[derive(Default)]
@@ -400,7 +400,7 @@ mod tests {
     fn the_longest_replies_fit() {
         let mut out = [0; REPLY_MAX];
         // A control character takes six bytes.
-        let id = "\u{1}".repeat(crate::send::ID_MAX);
+        let id = "\u{1}".repeat(crate::jobs::send::ID_MAX);
         let sent = Outcome::Sent { wait_us: u64::MAX - 500, duration_us: u64::MAX - 500 };
         assert!(Reply::ended(&id, sent).render(&mut out) > 0);
         assert!(Reply::Refused { id: Some(&id), error: &"x".repeat(160), retry: false }.render(&mut out) > 0);

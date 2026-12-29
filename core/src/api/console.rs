@@ -4,11 +4,11 @@ use core::fmt;
 
 use crate::board;
 use crate::channel::{Channel, InvalidChannel};
-use crate::code::{Code, CodeError};
-use crate::key::HOLD_MAX_MS;
+use crate::ir::code::{Code, CodeError};
+use crate::jobs::key::HOLD_MAX_MS;
+use crate::net::settings::{AddressError, Addressing, Settings, parse_static};
+use crate::net::wifi::{WifiNetwork, WifiNetworkError};
 use crate::net::{Hostname, HostnameError};
-use crate::settings::{AddressError, Addressing, Settings, parse_static};
-use crate::wifi::{WifiNetwork, WifiNetworkError};
 
 /// Longest line the console accepts: enough for `net wifi` with the longest name and password.
 pub const LINE_MAX: usize = 128;

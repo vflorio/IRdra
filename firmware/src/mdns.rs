@@ -1,12 +1,12 @@
-//! The mDNS responder: `irdra_core::mdns` over a UDP socket.
+//! The mDNS responder: `irdra_core::net::mdns` over a UDP socket.
 
 use embassy_futures::select::select;
 use embassy_net::Stack;
 use embassy_net::udp::{PacketMetadata, SendError, UdpMetadata, UdpSocket};
 use embassy_time::{Duration, Timer};
 use esp_hal::rng::Rng;
-use irdra_core::mdns::{self, GROUP, Host, PACKET_MAX, PORT};
 use irdra_core::net::Identity;
+use irdra_core::net::mdns::{self, GROUP, Host, PACKET_MAX, PORT};
 use log::warn;
 
 /// Largest query received: what fits in an Ethernet frame. A longer one is dropped by the socket.

@@ -17,8 +17,8 @@ use esp_hal::Async;
 use esp_hal::gpio::Level;
 use esp_hal::rmt::{self, ConfigError, PulseCode, Tx, TxChannelConfig, TxChannelCreator};
 use irdra_core::Channel;
-use irdra_core::capture::{Press, Transmissions};
-use irdra_core::signal::{DUTY_DEFAULT_PERCENT, FRAME_MAX, Frame, FrameError, Signal, carrier_cycles};
+use irdra_core::ir::capture::{Press, Transmissions};
+use irdra_core::ir::signal::{DUTY_DEFAULT_PERCENT, FRAME_MAX, Frame, FrameError, Signal, carrier_cycles};
 
 use crate::watchdog::{self, Task};
 use crate::{Outputs, counters};

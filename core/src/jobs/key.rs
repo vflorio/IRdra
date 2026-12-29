@@ -7,9 +7,9 @@
 
 use core::num::NonZeroU8;
 
-use crate::code::Code;
-use crate::encode::{Toggle, encode_into};
-use crate::signal::{Frame, FrameError, Part, RawCheck, RawError, Signal};
+use crate::ir::code::Code;
+use crate::ir::encode::{Toggle, encode_into};
+use crate::ir::signal::{Frame, FrameError, Part, RawCheck, RawError, Signal};
 
 /// Blocks for the raw frames of all lanes together: as many as a [`Slot`] can number.
 pub const RAW_BLOCKS: usize = 255;

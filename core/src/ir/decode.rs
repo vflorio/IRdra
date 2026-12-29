@@ -11,9 +11,9 @@
 //! Every step returns an `Option`, so a decoder reads as the frame's layout with `?` after each
 //! field, and the first mismatch makes it give up. [`decode`] tries them all in turn.
 
-use crate::code::{Code, Protocol};
-use crate::encode::Toggle;
-use crate::signal::Order;
+use crate::ir::code::{Code, Protocol};
+use crate::ir::encode::Toggle;
+use crate::ir::signal::Order;
 
 /// What the receiver saw of one key press: marks and spaces in microseconds, starting and ending
 /// with a mark, without the silence after them.
@@ -429,8 +429,8 @@ fn rca(received: &Received<'_>) -> Option<Decoded> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::encode::encode;
-    use crate::signal::{Frame, Signal};
+    use crate::ir::encode::encode;
+    use crate::ir::signal::{Frame, Signal};
 
     fn code(text: &str) -> Code {
         text.parse().unwrap_or_else(|e| panic!("{text}: {e}"))

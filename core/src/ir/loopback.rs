@@ -6,9 +6,9 @@
 
 use core::fmt;
 
-use crate::capture::Report;
-use crate::code::Code;
-use crate::encode::{Toggle, encode};
+use crate::ir::capture::Report;
+use crate::ir::code::Code;
+use crate::ir::encode::{Toggle, encode};
 
 /// One code per protocol, with both values of most bits. `rca` is missing: the TSOP38238 does not
 /// follow its 58 kHz carrier, and `rca38` is the same frame.
@@ -131,7 +131,7 @@ fn expected(code: Code, hold_ms: u32) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
     use crate::Protocol;
-    use crate::capture::{Burst, Grouper};
+    use crate::ir::capture::{Burst, Grouper};
 
     /// What the learner would see of `code` held for `hold_ms`, through perfect receivers.
     fn loop_back(code: Code, hold_ms: u32) -> Seen {

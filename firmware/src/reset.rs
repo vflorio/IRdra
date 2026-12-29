@@ -5,7 +5,7 @@
 
 use esp_hal::delay::Delay;
 use esp_hal::rtc_cntl::SocResetReason;
-use irdra_core::status::ResetReason;
+use irdra_core::api::status::ResetReason;
 use portable_atomic::{AtomicU32, Ordering};
 
 /// Why the firmware restarts the board.

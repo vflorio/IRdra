@@ -1,5 +1,5 @@
 //! The network settings, kept in the first sector of the `nvs` partition. The layout of the record
-//! is in `irdra_core::settings`; nothing else uses that partition, so ESP-IDF's format does not matter.
+//! is in `irdra_core::net::settings`; nothing else uses that partition, so ESP-IDF's format does not matter.
 //!
 //! Erasing a sector stops the whole chip for some tens of milliseconds, the transmitter's next
 //! frame included: settings are only written from the console.
@@ -7,7 +7,7 @@
 use esp_bootloader_esp_idf::partitions::{self, DataPartitionSubType, FlashRegion, PartitionType};
 use esp_hal::peripherals::FLASH;
 use esp_storage::FlashStorage;
-use irdra_core::settings::{RECORD_LEN, Settings};
+use irdra_core::net::settings::{RECORD_LEN, Settings};
 use log::{error, warn};
 
 #[derive(Debug)]

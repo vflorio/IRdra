@@ -6,8 +6,8 @@
 //! from its first mark, `-173` a fixed silence after it. A frame followed by `*` or `+` is repeated
 //! whole while the key is held: it is both the intro and the repeat of the signal.
 
-use crate::code::{Code, Protocol};
-use crate::signal::{BitSpec, Encoded, EncodedFrame, FrameBuilder, FrameError, Order, Signal};
+use crate::ir::code::{Code, Protocol};
+use crate::ir::signal::{BitSpec, Encoded, EncodedFrame, FrameBuilder, FrameError, Order, Signal};
 
 /// The toggle bit of RC5 and RC6: the caller flips it at every new key, and keeps it across the
 /// repeats of a held key, so that the receiver can tell a held key from two presses.
@@ -232,7 +232,7 @@ fn rca(carrier_hz: u32, d: u32, f: u32) -> Result<Encoded, FrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signal::{Frame, MARK_MAX_US, SPACE_MAX_US};
+    use crate::ir::signal::{Frame, MARK_MAX_US, SPACE_MAX_US};
 
     fn signal(text: &str, toggle: bool) -> Signal {
         let code: Code = text.parse().unwrap_or_else(|e| panic!("{text}: {e}"));

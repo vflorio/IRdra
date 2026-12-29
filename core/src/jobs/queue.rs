@@ -8,19 +8,19 @@
 //! The jobs of the control connection are also in the [`Ledger`], which remembers how they ended.
 
 use crate::channel::Channel;
-use crate::code::Code;
-use crate::control::{BadLine, Message, Reply, parse_line};
-use crate::encode::Toggle;
-use crate::key::{Key, RawPool, Source};
-use crate::ledger::{Entry, Ledger, State};
-use crate::sched::{Decision, Finished, Keys, LANES, Outcome, Refusal, Refused, Scheduler, Ticket};
-use crate::send::{Id, SendError, SendJob, parse_send};
-use crate::signal::{FrameError, Signal};
+use crate::ir::code::Code;
+use crate::ir::encode::Toggle;
+use crate::ir::signal::{FrameError, Signal};
+use crate::jobs::control::{BadLine, Message, Reply, parse_line};
+use crate::jobs::key::{Key, RawPool, Source};
+use crate::jobs::ledger::{Entry, Ledger, State};
+use crate::jobs::sched::{Decision, Finished, Keys, LANES, Outcome, Refusal, Refused, Scheduler, Ticket};
+use crate::jobs::send::{Id, SendError, SendJob, parse_send};
 
 /// The first ticket of the control connection's jobs, one for each entry of the ledger. Those below
 /// are free for others.
 pub const CONTROL_TICKETS: u8 = 128;
-const _: () = assert!(CONTROL_TICKETS as usize + crate::ledger::REMEMBERED <= 256);
+const _: () = assert!(CONTROL_TICKETS as usize + crate::jobs::ledger::REMEMBERED <= 256);
 
 /// A job that is over, for whoever waits for its ticket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +66,7 @@ impl Queue {
     }
 
     /// Does what a line of the control connection asks, and writes the line to reply into `out`, of
-    /// [`crate::control::REPLY_MAX`] bytes; returns its length. The jobs it cancels are passed to
+    /// [`crate::jobs::control::REPLY_MAX`] bytes; returns its length. The jobs it cancels are passed to
     /// `ended`.
     pub fn control(&mut self, line: &[u8], now_us: u64, out: &mut [u8], ended: impl FnMut(Ended)) -> usize {
         let done = match parse_line(line, &mut self.pool) {
@@ -221,8 +221,8 @@ fn release(pool: &mut RawPool, keys: Keys<Key>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::key::RAW_BLOCKS;
-    use crate::sched::{JOBS_MAX, JOBS_PER_LANE};
+    use crate::jobs::key::RAW_BLOCKS;
+    use crate::jobs::sched::{JOBS_MAX, JOBS_PER_LANE};
 
     const CODE: &str = r#"{"code":"nec1:4:8"}"#;
     const RAW: &str = r#"{"raw":{"carrierHz":38000,"intro":[9000,4500,560,40000],"repeat":[9000,2250,560,96000]}}"#;
