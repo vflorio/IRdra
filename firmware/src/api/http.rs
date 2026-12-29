@@ -2,8 +2,6 @@
 //! `irdra_core::api::serve`, its reply back out. A send request goes to the queue, and its worker
 //! waits for the job to end; `/learn` and `/events` wait for the learner's key presses.
 
-#![deny(clippy::large_stack_frames)]
-
 use embassy_futures::select::{Either, select};
 use embassy_net::Stack;
 use embassy_net::tcp::{self, TcpSocket};

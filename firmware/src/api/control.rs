@@ -98,6 +98,12 @@ pub async fn run(
 
 /// Greets the controller, then answers its lines and tells it what happens, until it leaves. May be
 /// dropped at any point: a job is either queued or not, and its outcome is remembered.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "clippy adds up every future awaited here, the four of the select among them, as if all \
+    were alive at once, while the whole future is 184 bytes (`-Zprint-type-sizes`); the reply and \
+    the line are in statics"
+)]
 async fn serve(
     socket: &mut TcpSocket<'_>,
     greeting: &Hello<'_>,

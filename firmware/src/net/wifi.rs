@@ -42,6 +42,11 @@ pub fn link_status() -> LinkStatus {
 }
 
 /// Starts the radio, set to join `network`. The scheduler must be running.
+#[expect(
+    clippy::large_stack_frames,
+    reason = "runs once, at boot; clippy adds up every step of the builders as a value of its own: \
+    `ControllerConfig` (248 bytes) three times, `StationConfig` (116) three times, `Config` (224)"
+)]
 pub fn start(
     wifi: WIFI<'static>,
     network: Option<&WifiNetwork>,

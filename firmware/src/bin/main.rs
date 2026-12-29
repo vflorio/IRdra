@@ -120,7 +120,7 @@ type DmaStorage = EthernetDmaStorage<ETHERNET_RX_FRAMES, ETHERNET_TX_FRAMES>;
 /// DMA descriptors and buffers (about 43 KiB), built in place rather than on the stack.
 #[cfg(not(feature = "wifi"))]
 static DMA_STORAGE: ConstStaticCell<DmaStorage> = ConstStaticCell::new(DmaStorage::new());
-static MDNS_BUFFERS: ConstStaticCell<mdns::Buffers> = ConstStaticCell::new(mdns::Buffers::new());
+static MDNS_BUFFERS: ConstStaticCell<mdns::Buffers> = ConstStaticCell::new(mdns::Buffers::EMPTY);
 static NET_RESOURCES: NetResources = NetResources(ConstStaticCell::new(StackResources::new()));
 
 /// `StackResources` holds a raw pointer (the DHCP hostname), so it is not `Send` and cannot sit in a
@@ -167,7 +167,7 @@ fn net_memory() -> &'static mut NetMemory {
 /// priority is that of the peripherals' interrupts, so it never cuts into the RMT's.
 static IR_EXECUTOR: StaticCell<InterruptExecutor<1>> = StaticCell::new();
 /// The transmitter's signal and RMT entries (about 3 KiB).
-static TX_MEMORY: ConstStaticCell<TxMemory> = ConstStaticCell::new(TxMemory::new());
+static TX_MEMORY: ConstStaticCell<TxMemory> = ConstStaticCell::new(TxMemory::EMPTY);
 /// The receiver's RMT entries (1 KiB), and the learner's grouper (two presses, about 4 KiB).
 #[cfg(not(feature = "mini"))]
 static RX_PULSES: ConstStaticCell<[PulseCode; rx::PULSES_MAX]> =

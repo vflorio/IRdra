@@ -1,8 +1,6 @@
 //! The serial bench console: UART bytes into the line editor, commands onto the queue and the
 //! learner. The editing and the parsing are in `irdra_core::api::console`.
 
-#![deny(clippy::large_stack_frames)]
-
 use embassy_time::{Duration, Instant};
 use esp_hal::Async;
 use esp_hal::uart::Uart;

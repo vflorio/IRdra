@@ -30,21 +30,15 @@ pub struct Buffers {
 }
 
 impl Buffers {
-    pub const fn new() -> Self {
-        Self {
-            rx_meta: [PacketMetadata::EMPTY; 4],
-            rx: [0; QUERY_MAX],
-            tx_meta: [PacketMetadata::EMPTY; 2],
-            tx: [0; PACKET_MAX],
-            answer: [0; PACKET_MAX],
-        }
-    }
-}
-
-impl Default for Buffers {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Empty buffers, for the static. A constant rather than a function, so that they are never
+    /// built on the stack.
+    pub const EMPTY: Self = Self {
+        rx_meta: [PacketMetadata::EMPTY; 4],
+        rx: [0; QUERY_MAX],
+        tx_meta: [PacketMetadata::EMPTY; 2],
+        tx: [0; PACKET_MAX],
+        answer: [0; PACKET_MAX],
+    };
 }
 
 /// Announces the board each time it gets an address, and answers the queries about it, forever.
@@ -108,7 +102,7 @@ async fn serve(socket: &mut UdpSocket<'_>, host: &Host<'_>, packet: &mut [u8]) -
     }
 }
 
-// Out of the async functions, as in `main`: formatting counts towards their stack frames.
+// Out of the async functions, as in `api::http`: formatting counts towards their stack frames.
 fn log_unsent(sent: Result<(), SendError>) {
     if let Err(e) = sent {
         warn!("mDNS packet not sent: {e:?}");

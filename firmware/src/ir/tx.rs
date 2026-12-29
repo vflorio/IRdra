@@ -61,15 +61,9 @@ pub struct TxMemory {
 }
 
 impl TxMemory {
-    pub const fn new() -> Self {
-        Self { signal: Signal::EMPTY, pulses: [PulseCode::end_marker(); PULSES_MAX] }
-    }
-}
-
-impl Default for TxMemory {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Nothing to send yet, for the static. A constant rather than a function, so that it is never
+    /// built on the stack.
+    pub const EMPTY: Self = Self { signal: Signal::EMPTY, pulses: [PulseCode::end_marker(); PULSES_MAX] };
 }
 
 /// The RMT channel of the transmitter, once configured.
