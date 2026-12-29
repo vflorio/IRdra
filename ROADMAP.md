@@ -343,7 +343,9 @@ Boards in a lab have no serial cable: what their console logs has to reach the c
 - [x] The logger (`firmware/src/sys/journal.rs`) prints each line as before and writes it into the journal; the replies that the controller is sent anyway (`sent`, …) stay out of it.
 - [x] On the control connection, `{"logs":{"after":N}}` sends the lines after `N`, then the new ones as they come. The controller asks again on each connection, so a drop loses nothing that is still kept.
 - [x] `GET /logs`: the lines kept, as JSON lines.
-- [ ] On the boards: lines arrive live; a controller that reconnects with `after` gets only what it missed; after a `reboot` the lines before it come with `earlier`; after a power-on the numbers start over.
+- [x] On the boards, over Wi-Fi: `GET /logs` on both; on the full board a line arrives on the control connection as it is logged, a controller that connects again with `after` gets only the lines it missed, and the replies it is sent anyway stay out. After a `reboot` from the console the 16 lines before it came back with `earlier`, numbered on from 17.
+  - A reset from the EN pin (the button, `espflash`, opening the serial port) is a power-on for the chip: esp-hal clears the persistent RTC memory then, and the numbers start from 1 again.
+  - [ ] Not seen yet: a reset of the hardware watchdog. esp-hal clears the RTC memory only after a power-on, so the lines should be kept as after a `reboot`.
 - [ ] Not kept: the message of a panic, which `esp-backtrace` prints to the UART only. Only the cause, `panic`, survives.
 
 ## Later

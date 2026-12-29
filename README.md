@@ -325,7 +325,7 @@ Both sides send JSON objects, one per line. The board speaks first:
 - One controller at a time: a new connection takes the place of the old one. Just after a drop it may be refused, for some tens of milliseconds: try again. Send a `ping` every 5 s; after 15 s of silence the board closes the connection.
 - A line is at most 8 KiB; a longer one closes the connection.
 
-The board's log, the lines that its serial console shows, can follow on the same connection. The board keeps the last 64 in RTC memory, which a reset leaves alone but a power-on clears, so after a `watchdog`, `stuckTask` or `panic` reset the lines before it are still there:
+The board's log, the lines that its serial console shows, can follow on the same connection. The board keeps the last 64 in RTC memory, which a reset leaves alone but a power-on clears, so after a `reboot`, `panic`, `stuckTask` or `watchdog` reset the lines before it are still there. The reset button, flashing and opening the serial port reset the chip as a power-on does (`lastReset` is then `powerOn`), and clear them too:
 
 ```json
 {"log":{"seq":1235,"ms":5021,"level":"warn","text":"address lost"}}
