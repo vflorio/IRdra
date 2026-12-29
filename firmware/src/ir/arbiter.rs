@@ -17,11 +17,11 @@ use irdra_core::jobs::send::{Id, SendError};
 use irdra_core::{Channel, Code};
 use log::error;
 
-use crate::tx::{Transmitter, TxError};
-use crate::watchdog::{self, Task};
+use crate::ir::tx::{Transmitter, TxError};
+use crate::sys::watchdog::{self, Task};
 
 /// The connections the HTTP server serves at once: two `/events` subscribers, a send and `/status`.
-/// Whoever drives the board all day uses the control connection instead: see [`crate::control`].
+/// Whoever drives the board all day uses the control connection instead: see [`crate::api::control`].
 pub const HTTP_WORKERS: usize = 4;
 
 /// Those who can wait for a job: the HTTP workers and the console.

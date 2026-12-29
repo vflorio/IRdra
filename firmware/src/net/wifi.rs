@@ -19,7 +19,7 @@ use irdra_core::net::LinkStatus;
 use irdra_core::net::wifi::{Backoff, WifiNetwork};
 use log::{error, info, warn};
 
-use crate::counters::LINK_DROPS;
+use crate::sys::counters::LINK_DROPS;
 
 /// The heap, in two pieces: what the network buffers leave of `dram2`, and the rest in the main DRAM.
 ///

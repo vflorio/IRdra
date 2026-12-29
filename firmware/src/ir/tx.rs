@@ -6,7 +6,7 @@
 //! carrier generated in hardware, and the silence after the frame is waited out on an embassy
 //! timer. SIG idles low, so the outputs are only switched while no LED can light.
 //!
-//! Only the arbiter task has it, and tells it which key to send: see [`crate::arbiter`].
+//! Only the arbiter task has it, and tells it which key to send: see [`crate::ir::arbiter`].
 
 use core::cell::RefCell;
 
@@ -20,8 +20,9 @@ use irdra_core::Channel;
 use irdra_core::ir::capture::{Press, Transmissions};
 use irdra_core::ir::signal::{DUTY_DEFAULT_PERCENT, FRAME_MAX, Frame, FrameError, Signal, carrier_cycles};
 
-use crate::watchdog::{self, Task};
-use crate::{Outputs, counters};
+use crate::ir::Outputs;
+use crate::sys::counters;
+use crate::sys::watchdog::{self, Task};
 
 /// RMT entries of the longest frame: one per mark and space pair.
 pub const PULSES_MAX: usize = FRAME_MAX / 2;

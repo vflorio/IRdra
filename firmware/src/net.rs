@@ -12,15 +12,32 @@
 //! With `Checksum::Tx`, smoltcp writes correct checksums into every frame: the EMAC recomputes
 //! the same values when the frame fits, and leaves them when it does not. Received frames are
 //! still verified by the EMAC alone.
+//!
+//! Its submodules: the PHY or the Wi-Fi radio, the mDNS responder, and the settings in flash.
+
+pub mod mdns;
+#[cfg(not(feature = "wifi"))]
+pub mod phy;
+pub mod settings;
+#[cfg(feature = "wifi")]
+pub mod wifi;
 
 use core::future::Future;
 use core::pin::pin;
 use core::task::Context;
 
+use embassy_net::StaticConfigV4;
 use embassy_net_driver::{Capabilities, Checksum, Driver, HardwareAddress, LinkState};
 use embassy_time::{Duration, Timer};
+use irdra_core::net::Ipv4Config;
 
-use crate::watchdog::{self, Task};
+use crate::sys::watchdog::{self, Task};
+
+/// The link of the board's network interface: Ethernet's, or Wi-Fi's.
+#[cfg(not(feature = "wifi"))]
+pub use phy::link_status;
+#[cfg(feature = "wifi")]
+pub use wifi::link_status;
 
 /// Frames the stack takes before the other tasks run.
 ///
@@ -97,4 +114,9 @@ impl<D: Driver> Driver for BoardDriver<D> {
     fn hardware_address(&self) -> HardwareAddress {
         self.driver.hardware_address()
     }
+}
+
+/// The board's IPv4 configuration, as the stack holds it, in the terms of `irdra_core`.
+pub fn ipv4_config(cfg: &StaticConfigV4) -> Ipv4Config {
+    Ipv4Config { address: cfg.address.address(), prefix_len: cfg.address.prefix_len(), gateway: cfg.gateway }
 }

@@ -25,7 +25,7 @@ use esp_hal::gpio::Output;
 use irdra_core::net::{Duplex, LinkStatus, Speed, link_change};
 use log::{info, warn};
 
-use crate::counters::LINK_DROPS;
+use crate::sys::counters::LINK_DROPS;
 
 /// How often the link is read from the PHY: a cable unplug is noticed within this time.
 pub const LINK_POLL_PERIOD: Duration = Duration::from_millis(250);

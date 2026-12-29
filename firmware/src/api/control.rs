@@ -16,8 +16,8 @@ use irdra_core::board;
 use irdra_core::jobs::control::{CAPTURE_END, Hello, LINE_MAX, Lines, REPLY_MAX, capture_start, hello, line_too_long};
 use log::{info, warn};
 
-use crate::arbiter;
-use crate::learn::{self, LEARNED};
+use crate::ir::arbiter;
+use crate::ir::learn::{self, LEARNED};
 
 pub const CONTROL_PORT: u16 = 4747;
 

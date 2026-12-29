@@ -14,7 +14,7 @@ use esp_hal::rtc_cntl::{Rwdt, RwdtStage};
 use irdra_core::watch::Watch;
 use log::error;
 
-use crate::reset::{self, Cause};
+use crate::sys::reset::{self, Cause};
 
 /// The hardware watchdog resets the chip when not fed for this long.
 const HARDWARE_TIMEOUT: esp_hal::time::Duration = esp_hal::time::Duration::from_secs(5);

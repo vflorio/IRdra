@@ -54,7 +54,7 @@ The biggest risk: everything else depends on the network, and the esp-hal Ethern
   - Found on the way: the PHY must be powered (GPIO12) only after the clock is running, because its nRST has no capacitor. The probe does it from its `Phy::init`, which runs inside `Ethernet::new` after the clock is configured; the real firmware does the same.
 - [x] Link up at 100 Mbit/s full duplex and frames received from the network, with the IR circuit wired as in the schematic.
 - [x] Bring up embassy-net on top of the async driver (`Ethernet::into_async`), reusing the probe's power-sequencing `Phy` wrapper around `GenericPhy`.
-  - `firmware/src/phy.rs`: `BoardPhy` powers the PHY from `init`, and reads the link at most every 250 ms: `GenericPhy::poll_link` wakes its caller at once, which would have kept the embassy-net runner reading MDIO in a busy loop. The runner is woken by an embassy timer for the next reading instead.
+  - `firmware/src/net/phy.rs`: `BoardPhy` powers the PHY from `init`, and reads the link at most every 250 ms: `GenericPhy::poll_link` wakes its caller at once, which would have kept the embassy-net runner reading MDIO in a busy loop. The runner is woken by an embassy timer for the next reading instead.
   - Fallback if the esp-hal driver misbehaves under load: the `esp-emac` or `ph-esp32-mac` crates, both bare metal with embassy-net support.
 - [x] DHCP, with the hostname `irdra-XXXXXX` from the last three bytes of the MAC; log the address on the console.
   - MAC and hostname are derived in `core::net::Identity`; the hostname is sent as DHCP option 12. mDNS (so that `irdra-XXXXXX.local` resolves) is still phase 7.
@@ -102,7 +102,7 @@ Status: done, 62 tests in `core/` pass.
 
 - [x] `tx`: RMT TX channel on GPIO4, 4 memory blocks (512 durations), 1 µs ticks, idle level low, carrier modulation on with high and low counts computed from `carrier_hz`, duty and the RMT source clock.
   - How: one frame per RMT transmission (`await` its completion), the trailing gap waited on with an embassy `Timer`. Frames over 512 durations are already refused by validation, so no refill or wrap mode is needed.
-  - Done (`firmware/src/tx.rs`). On the ESP32 the RMT runs from its 80 MHz source clock, divided by 80 per channel for the 1 µs ticks; the carrier is counted in source clock cycles (`signal::carrier_cycles`: 38.4 kHz is 2083 cycles, 687 high). `Frame::pulse_pairs` gives the RMT entries, the last with a zero space, which ends the transmission after the last mark; a test checks that every encoded frame stays within the RMT's 15-bit durations.
+  - Done (`firmware/src/ir/tx.rs`). On the ESP32 the RMT runs from its 80 MHz source clock, divided by 80 per channel for the 1 µs ticks; the carrier is counted in source clock cycles (`signal::carrier_cycles`: 38.4 kHz is 2083 cycles, 687 high). `Frame::pulse_pairs` gives the RMT entries, the last with a zero space, which ends the transmission after the last mark; a test checks that every encoded frame stays within the RMT's 15-bit durations.
   - The `Transmitter` owns RMT channel 0 and the mux, so the mux only switches while SIG is low. It waits for the end of the previous frame's gap before each frame, so a key never starts inside the gap of the one before, whichever channel it was on.
   - Its job, signal and RMT entries (`TxMemory`, about 3.5 KiB) live in a static: the job is parsed straight into it (`accept`), so no task future or stack frame carries a 450-byte job or a 2 KiB signal. Clippy counts every formatting temporary of a function towards its frame, so the log lines of the tasks are in small synchronous helpers.
   - Static RAM is now about 166 KiB (the 33 KiB raw pool is the largest addition), leaving about 29 KiB of stack, down from 73 KiB.
@@ -123,8 +123,8 @@ Status: NEC works on a TV, short; held keys and the other protocol families wait
 ## Phase 4 — Capturing
 
 - [x] `rx`: RMT RX channel on GPIO5 (inverted: the TSOP output is active low), 4 memory blocks, 1 µs ticks, glitch filter at the maximum (~3 µs), idle threshold 15 ms; re-arm immediately after each burst. A burst may hold several frames (RCA's gap is 7.4 ms): `capture` splits them at spaces of 6 ms or more, so the threshold may be anything from 6 ms up.
-  - Done (`firmware/src/rx.rs`), on RMT channel 4, whose 4 blocks follow the transmitter's. The ESP32 cannot refill an RMT receiver, so a burst over 256 entries is dropped and logged.
-  - The receiver task never waits for the learner: it copies each burst into one of 4 shared buffers, queues its index and re-arms; the learner (`firmware/src/learn.rs`) owns the grouper and gives each buffer back. A burst that finds no free buffer is dropped and logged.
+  - Done (`firmware/src/ir/rx.rs`), on RMT channel 4, whose 4 blocks follow the transmitter's. The ESP32 cannot refill an RMT receiver, so a burst over 256 entries is dropped and logged.
+  - The receiver task never waits for the learner: it copies each burst into one of 4 shared buffers, queues its index and re-arms; the learner (`firmware/src/ir/learn.rs`) owns the grouper and gives each buffer back. A burst that finds no free buffer is dropped and logged.
 - [x] PCNT unit on GPIO14 counting the TSMP98000 carrier pulses; read and clear it at the end of each frame; `carrier = pulses / total mark time`.
   - How to validate: transmit known carriers (36, 38, 40, 56, 58 kHz) from one of the board's own channels at the receivers and compare. If the estimate is off by more than about 2 %, because the TSOP envelope is stretched or shortened by tens of microseconds per mark, switch to measuring the period directly: a second RMT RX channel on GPIO14 at 80 MHz resolution with one memory block records the first few dozen carrier cycles of the frame (the TX and TSOP channels then get 3 and 4 blocks).
   - Validated with the channel 0 LED at about 15 cm from the receivers, read and cleared per burst: 36 kHz +0.04 %, 38 kHz −1.0 to −1.3 %, 40 kHz −1.0 %. Within 2 % without correction, so `MARK_EXCESS_US` stays 0 and no second RMT channel is needed for 36–40 kHz.
@@ -199,7 +199,7 @@ Status: done. A remote was learned with `tools/learn.py` and its map replayed on
   - Slots are not `Clone` and are released by value (`Key::release`), so a slot cannot be released twice. The pool is about 33 KiB and goes in a static, behind the same lock as the scheduler.
   - Request buffer: 1 KiB per worker, plus one of 8 KiB shared by all, for the raw keys that need it (the largest, as captured, is 6.6 KiB). A request moves to it once its head gives its size, and holds it only until its body is parsed, 10 s at most; another one waits up to 5 s, then gets `503`.
 - [x] Firmware: the arbiter task, the job completion signal back to the HTTP workers, `POST /channels/{n}/cancel`, per-lane queue depth in `/status`.
-  - Done (`firmware/src/arbiter.rs` over `core/src/jobs/queue.rs`, which puts the scheduler and the pool behind one lock). Each HTTP worker and the console is a `Client`, with one job at a time and a signal for its end; the ticket of a job is its client's number.
+  - Done (`firmware/src/ir/arbiter.rs` over `core/src/jobs/queue.rs`, which puts the scheduler and the pool behind one lock). Each HTTP worker and the console is a `Client`, with one job at a time and a signal for its end; the ticket of a job is its client's number.
   - The arbiter runs on an interrupt executor. On the executor of the other tasks, requests with raw keys arriving during a held key delayed a repeat by up to 5.9 ms; from the interrupt, by 0.26 ms at most.
   - The receiver's task runs there too, and its idle threshold goes from 15.0 to 15.1 ms. A phase 4 bug found here: Sony codes whose gap is 15.0 ms (`sony20` with six bits set) lost two presses in three, the next frame starting while the RMT was being re-armed. `tools/loopback.py` now always sends codes with the gaps nearest to the threshold.
   - `duringTx` looks at the last 16 keys sent, not only at the last: under load, other channels send between the end of a press and its report.
@@ -216,7 +216,7 @@ Status: built. Alone, one NEC key takes 67 ms, 2 s of hold 1956 ms, and three ke
 ## Phase 7 — Hardening
 
 - [x] Hardware watchdog (RWDT) fed by the arbiter loop; a panic or a stuck task reboots the board.
-  - Done (`core/src/watch.rs`, `firmware/src/watchdog.rs`, `firmware/src/reset.rs`), in two layers. The arbiter, the main executor and the network stack check in, each saying how long it may take until it does again (the arbiter, for every frame); a task beside the arbiter restarts the board if one is late, and otherwise feeds the RWDT, which resets the chip after 5 s.
+  - Done (`core/src/watch.rs`, `firmware/src/sys/watchdog.rs`, `firmware/src/sys/reset.rs`), in two layers. The arbiter, the main executor and the network stack check in, each saying how long it may take until it does again (the arbiter, for every frame); a task beside the arbiter restarts the board if one is late, and otherwise feeds the RWDT, which resets the chip after 5 s.
   - The cause of a restart is kept in RTC memory, so the next boot tells a panic from a stuck task and from the `reboot` command.
   - Checked on the board with a build that fails on command: a panic, an endless loop in a task, interrupts left off and an arbiter that waits forever each end in a restart, within 7 s, with the right cause in `/status`. A key held for 10 s and a raw key with a gap of 9 s do not.
 - [x] HTTP timeouts: a connection that sends nothing for 5 s is closed; a request body larger than the buffer gets `413`.
@@ -229,9 +229,9 @@ Status: built. Alone, one NEC key takes 67 ms, 2 s of hold 1956 ms, and three ke
   - Spare sockets, tried first, made no difference once the frames came in small batches.
 - [x] Counters in `/status`: frames sent per channel, captures, decode failures, refused requests, link drops, last reset reason.
 - [x] Network configuration stored in flash (`esp-storage`): static address or DHCP, hostname; set from the console.
-  - Done (`core/src/net/settings.rs`, `firmware/src/settings.rs`): one record with a CRC in the first sector of the `nvs` partition, applied at the next boot. A record that cannot be read means DHCP and the default hostname.
+  - Done (`core/src/net/settings.rs`, `firmware/src/net/settings.rs`): one record with a CRC in the first sector of the `nvs` partition, applied at the next boot. A record that cannot be read means DHCP and the default hostname.
 - [x] mDNS announcement of `irdra-XXXXXX.local` and an `_irdra._tcp` service, so hosts find boards without a DHCP reservation.
-  - Done (`core/src/net/mdns.rs`, `firmware/src/mdns.rs`), without probing for name conflicts. Checked with Avahi: the name resolves and the service is listed with its address, port and version.
+  - Done (`core/src/net/mdns.rs`, `firmware/src/net/mdns.rs`), without probing for name conflicts. Checked with Avahi: the name resolves and the service is listed with its address, port and version.
 - [x] Version from `git describe` embedded at build time and reported by `/status` and the console banner.
 
 Found on the way: encoding a code took 12 KiB of stack in the arbiter's interrupt, on top of whatever task it interrupted, because signals of 2 KiB were passed by value. Encoders now build short frames, copied into the transmitter's signal in place.
@@ -251,7 +251,7 @@ The mini is a second, smaller board: an ESP32 DevKit V1 (30 pins, WROOM-32) driv
 It runs the same firmware, built with the feature `mini`.
 
 - [x] `core/src/board.rs`: name, number of channels, receivers or not. Everything sized by the channels follows (`Channel::COUNT`, `LANES`); without receivers `/learn` and `/events` answer `404`, and `learn` and `loopback` are refused on the console.
-- [x] Outputs of the mini (`firmware/src/direct.rs`): the GPIO matrix moves the output of RMT channel 0 from pin to pin, while it is low; the other pins are held low. CH0–CH7 are GPIO 23, 22, 21, 19, 18, 17, 16, 4.
+- [x] Outputs of the mini (`firmware/src/ir/direct.rs`): the GPIO matrix moves the output of RMT channel 0 from pin to pin, while it is low; the other pins are held low. CH0–CH7 are GPIO 23, 22, 21, 19, 18, 17, 16, 4.
 - [x] A network driver whose link never comes up (`firmware/src/offline.rs`) stands in for Wi-Fi, so that the stack, the HTTP server and the console are the same code on both boards. Until phase 9 the mini is driven from the console only.
 - [x] `"board"` in `/status` and in the boot log; `./flash.sh -B mini`; `check.sh` tests, builds and lints both.
 - [ ] On the mini: the boot log says `(mini)`; `./console.sh -d 2 $(seq 0 7)` and a `send` on each channel light only that channel's LED; none lights at power-on or on reset.
@@ -276,7 +276,7 @@ The biggest unknown is RAM, so a spike comes first, on whichever board is at han
   - `esp-radio` 1.0.0-beta.1 is the release for esp-hal 1.2, which the firmware uses. 1.0.0-rc.0 wants esp-hal 1.3 and Rust 1.100: move all the esp crates together, or not at all.
   - It needs a heap (`esp-alloc`), the only one in the firmware: nothing else may allocate.
   - Room for it on the full board: 43 KiB of Ethernet DMA go away, and `dram2` (96 KiB, all HTTP buffers now) is nearly freed by phase 10. If the spike does not fit before that, cut the HTTP workers for the time being.
-- [x] RAM, until phase 10 frees the HTTP buffers: `firmware/src/wifi.rs` has a heap of 62 KiB on the full board, 34 in `dram2` and 28 in the main DRAM, and 64 on the mini. The HTTP workers go down to 18 with 512-byte socket buffers on the full board, and to 12 on the mini. 23 KiB are left for the stack on the full board, 60 on the mini.
+- [x] RAM, until phase 10 frees the HTTP buffers: `firmware/src/net/wifi.rs` has a heap of 62 KiB on the full board, 34 in `dram2` and 28 in the main DRAM, and 64 on the mini. The HTTP workers go down to 18 with 512-byte socket buffers on the full board, and to 12 on the mini. 23 KiB are left for the stack on the full board, 60 on the mini.
   - The driver may hold 12 frames at once each way instead of 32, so that a burst cannot fill the heap: at most 49 of the 62 KiB used under a flood of requests.
   - Interrupts run on the stack of the thread they cut into, the arbiter's included; `esp-rtos` adds 6 KiB for them to the stack of every thread of the driver.
 - [x] Credentials in flash, next to the address: `net wifi <ssid> <password>` on the console, `net wifi forget`. Neither `net` nor `/status` nor the log ever shows the password: a line about Wi-Fi that does not parse is not quoted in the log either.

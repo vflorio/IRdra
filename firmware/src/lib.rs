@@ -1,32 +1,23 @@
-//! IRdra firmware library: hardware drivers only.
+//! IRdra firmware library: the drivers, and the tasks that move bytes and events between the
+//! peripherals, the network and `irdra-core`, where everything that needs no chip lives.
 //!
-//! Everything that needs no chip lives in `irdra-core`; the modules here move bytes and events
-//! between the peripherals and it.
+//! - [`ir`]: the transmitter and its outputs, the receivers, the learner, and the arbiter that
+//!   feeds the transmitter the scheduler's keys;
+//! - [`net`]: the network driver, the PHY or the Wi-Fi radio, mDNS, and the settings in flash;
+//! - [`api`]: the HTTP server, the control connection and the serial console;
+//! - [`sys`]: the watchdog, restarts and their cause, and the counters for `/status`.
 
 #![no_std]
+#![deny(
+    clippy::mem_forget,
+    reason = "mem::forget is generally not safe to do with esp_hal types, especially those \
+    holding buffers for the duration of a data transfer."
+)]
 
-pub mod arbiter;
-pub mod control;
-pub mod counters;
-#[cfg(feature = "mini")]
-pub mod direct;
-pub mod learn;
-pub mod mdns;
-#[cfg(not(feature = "mini"))]
-pub mod mux;
+pub mod api;
+pub mod ir;
 pub mod net;
-#[cfg(not(feature = "wifi"))]
-pub mod phy;
-pub mod reset;
-pub mod rx;
-pub mod settings;
-pub mod tx;
-pub mod watchdog;
-#[cfg(feature = "wifi")]
-pub mod wifi;
+pub mod sys;
 
-/// What routes the transmitter to a channel.
-#[cfg(feature = "mini")]
-pub type Outputs = direct::Direct;
-#[cfg(not(feature = "mini"))]
-pub type Outputs = mux::Mux<'static>;
+/// The crate's version and the commit: see `build.rs`.
+pub const VERSION: &str = env!("IRDRA_VERSION");

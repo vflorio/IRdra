@@ -10,9 +10,9 @@ use irdra_core::api::history::History;
 use irdra_core::ir::capture::{Burst, Grouper, Press, RepeatKind, Report};
 use log::{info, warn};
 
-use crate::counters::{CAPTURES, UNDECODED};
-use crate::rx::{BURSTS, FILLED, FREE, Filled};
-use crate::tx;
+use crate::ir::rx::{BURSTS, FILLED, FREE, Filled};
+use crate::ir::tx;
+use crate::sys::counters::{CAPTURES, UNDECODED};
 
 /// How often a reader waiting for a press looks for a new one.
 const WAIT_STEP: Duration = Duration::from_millis(20);
