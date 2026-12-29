@@ -40,6 +40,7 @@ pub enum Route {
     Cancel(Channel),
     Learn { timeout_ms: u32 },
     Events,
+    Logs,
 }
 
 /// Maps a request to the route that serves it.
@@ -54,6 +55,7 @@ pub fn route(request: &Request<'_>) -> Result<Route, HttpError> {
     };
     match request.path {
         "/status" => get(Route::Status),
+        "/logs" => get(Route::Logs),
         "/events" if board::RECEIVERS => get(Route::Events),
         "/learn" if board::RECEIVERS => post(Route::Learn { timeout_ms: learn_timeout(request.query)? }),
         path => match channel_action(path).ok_or(HttpError::NotFound)? {
@@ -105,6 +107,9 @@ pub enum Served<'a> {
     /// [`capture_json`], [`EVENT_END`]) and [`EVENTS_KEEP_ALIVE`] when there are none, until the
     /// client leaves; or reply with [`reply_events_full`].
     Events,
+    /// Send [`logs_head`], then the lines of the journal, as
+    /// [`crate::journal::Line::render`] writes them, and close.
+    Logs,
 }
 
 /// Serves the bytes `received` so far on a connection, writing any response into `out`. What
@@ -121,6 +126,7 @@ pub fn serve<'a>(received: &'a [u8], limits: Limits, out: &mut [u8]) -> Served<'
         Ok(Route::Cancel(lane)) => Served::Cancel { lane },
         Ok(Route::Learn { timeout_ms }) => Served::Learn { timeout_ms },
         Ok(Route::Events) => Served::Events,
+        Ok(Route::Logs) => Served::Logs,
         Err(error) => reply_error(error, out),
     }
 }
@@ -202,7 +208,12 @@ pub fn reply_no_capture(timeout_ms: u32, out: &mut [u8]) -> Served<'static> {
 
 /// The head of the reply to `/events`; the events follow.
 pub fn events_head(out: &mut [u8]) -> Result<usize, HttpError> {
-    http::render_event_stream_head(out)
+    http::render_stream_head("text/event-stream", out)
+}
+
+/// The head of the reply to `/logs`: one JSON object a line, until the connection closes.
+pub fn logs_head(out: &mut [u8]) -> Result<usize, HttpError> {
+    http::render_stream_head("application/x-ndjson", out)
 }
 
 /// What comes before the JSON of capture number `seq` in the event stream. The number is the
@@ -700,6 +711,18 @@ mod tests {
         let n = event_head(7, &mut out).unwrap();
         assert_eq!(&out[..n], b"event: capture\nid: 7\ndata: ");
         assert_eq!(event_head(7, &mut [0; 8]), Err(HttpError::ResponseTooLarge));
+    }
+
+    #[test]
+    fn logs() {
+        let mut out = [0u8; 1024];
+        assert_eq!(served(b"GET /logs HTTP/1.1\r\n\r\n", &mut out), Served::Logs);
+        let reply = reply_text(served(b"POST /logs HTTP/1.1\r\n\r\n", &mut out), &out);
+        assert!(reply.starts_with("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\n"), "{reply}");
+        let n = logs_head(&mut out).unwrap();
+        let head = core::str::from_utf8(&out[..n]).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\n"), "{head}");
+        assert!(head.ends_with("\r\n\r\n") && !head.contains("Content-Length"), "{head}");
     }
 
     #[test]

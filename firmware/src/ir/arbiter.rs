@@ -11,6 +11,7 @@ use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
+use irdra_core::jobs::control::Answer;
 use irdra_core::jobs::queue::{CONTROL_TICKETS, Ended, Queue};
 use irdra_core::jobs::sched::{Decision, LANES, Outcome, Ticket};
 use irdra_core::jobs::send::{Id, SendError};
@@ -90,9 +91,9 @@ pub async fn cancel(lane: Channel) -> usize {
     QUEUE.lock().await.cancel(lane, report)
 }
 
-/// Does what a line of the control connection asks, and writes the reply into `out`; returns its
-/// length.
-pub async fn control(line: &[u8], out: &mut [u8]) -> usize {
+/// Does what a line of the control connection asks, and writes the reply into `out`: see
+/// `Queue::control`.
+pub async fn control(line: &[u8], out: &mut [u8]) -> Answer {
     let len = QUEUE.lock().await.control(line, now_us(), out, report);
     // Not every line queues a job, but looking at the queue once more costs nothing.
     QUEUED.signal(());

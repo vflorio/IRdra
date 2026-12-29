@@ -9,14 +9,17 @@
 //! - [`jobs`]: the keys the channels are asked to send, and which one goes out next.
 //! - [`net`]: the board on its network: identity, Wi-Fi, mDNS, and the settings kept in flash.
 //! - [`api`]: how hosts and people talk to the board: HTTP, the serial console, the reports.
+//! - [`journal`]: the last lines of the board's log, kept through resets for the controller.
 
 #![cfg_attr(not(test), no_std)]
 
 pub mod api;
 pub mod board;
 pub mod channel;
+mod crc;
 pub mod ir;
 pub mod jobs;
+pub mod journal;
 pub mod net;
 mod text;
 pub mod watch;

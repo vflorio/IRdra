@@ -1,6 +1,7 @@
 //! The HTTP server: [`HTTP_WORKERS`](arbiter::HTTP_WORKERS) workers, one TCP socket each, request bytes into
 //! `irdra_core::api::serve`, its reply back out. A send request goes to the queue, and its worker
-//! waits for the job to end; `/learn` and `/events` wait for the learner's key presses.
+//! waits for the job to end; `/learn` and `/events` wait for the learner's key presses; `/logs`
+//! copies the journal out.
 
 use embassy_futures::select::{Either, select};
 use embassy_net::Stack;
@@ -23,7 +24,7 @@ use crate::VERSION;
 use crate::ir::arbiter::{self, Client};
 use crate::ir::learn::{self, LEARNED, Subscription};
 use crate::net::{ipv4_config, link_status};
-use crate::sys::counters;
+use crate::sys::{counters, journal};
 
 pub const HTTP_PORT: u16 = 80;
 /// A client from which nothing comes for this long while its request is incomplete is dropped, so
@@ -159,6 +160,7 @@ enum Work {
         timeout_ms: u32,
     },
     Events,
+    Logs,
     /// Hang up: the client closed before its request was complete, or no reply fits.
     Nothing,
     /// The request is larger than the buffer: receive the rest in the shared one.
@@ -210,6 +212,7 @@ async fn exchange(
                 n
             }
         },
+        Work::Logs => return send_logs(socket, response).await,
         Work::Nothing | Work::Larger => return Ok(()),
     };
     write_reply(socket, &response[..len]).await
@@ -267,6 +270,7 @@ async fn receive_request(
             }
             Served::Learn { timeout_ms } => return Ok(Work::Learn { timeout_ms }),
             Served::Events => return Ok(Work::Events),
+            Served::Logs => return Ok(Work::Logs),
             Served::Status => return Ok(worker.board.reply_status(response).await.into()),
             Served::Reply(n) => return Ok(Work::Reply(n)),
             Served::Abort => return Ok(Work::Nothing),
@@ -329,6 +333,21 @@ async fn events(socket: &mut TcpSocket<'_>, _subscription: Subscription, respons
             Either::Second(()) => return Ok(()),
         }
     }
+}
+
+/// Serves `GET /logs`: the lines the journal holds as the request arrives, oldest first.
+async fn send_logs(socket: &mut TcpSocket<'_>, response: &mut [u8]) -> Result<(), ConnError> {
+    let Ok(head) = api::logs_head(response) else { return Ok(()) };
+    write(socket, &response[..head]).await.map_err(ConnError::Tcp)?;
+    let (_, end) = journal::bounds();
+    let mut sent = None;
+    while let Some((seq, len)) =
+        journal::after(sent).filter(|line| line.seq < end).map(|line| (line.seq, line.render(response)))
+    {
+        write(socket, &response[..len]).await.map_err(ConnError::Tcp)?;
+        sent = Some(seq);
+    }
+    socket.flush().await.map_err(ConnError::Tcp)
 }
 
 /// Sends press `seq` as an event. If the press is overwritten meanwhile, the error closes the

@@ -3,6 +3,7 @@
 use core::fmt;
 use core::net::Ipv4Addr;
 
+use crate::crc::crc32;
 use crate::net::wifi::{SSID_MAX, WifiNetwork};
 use crate::net::{Hostname, Ipv4Config};
 
@@ -204,13 +205,6 @@ impl Settings {
     }
 }
 
-/// CRC-32 as in Ethernet and zip.
-fn crc32(bytes: &[u8]) -> u32 {
-    !bytes.iter().fold(u32::MAX, |crc, &b| {
-        (0..8).fold(crc ^ u32::from(b), |crc, _| (crc >> 1) ^ if crc & 1 == 1 { 0xedb8_8320 } else { 0 })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,11 +225,6 @@ mod tests {
         let crc = crc32(&record[..CRC_AT_1]);
         record[CRC_AT_1..CRC_AT_1 + 4].copy_from_slice(&crc.to_le_bytes());
         record
-    }
-
-    #[test]
-    fn crc32_check_value() {
-        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
     }
 
     #[test]

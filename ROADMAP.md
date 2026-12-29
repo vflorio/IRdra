@@ -335,6 +335,17 @@ On the boards:
 Exit check: every channel busy over one connection; with the connection cut at random for an hour, every key is sent exactly once or reported as not sent.
 Status: checked on both boards over Wi-Fi, for minutes; not yet with a LED at the receivers.
 
+## Phase 11 — The log, from afar
+
+Boards in a lab have no serial cable: what their console logs has to reach the controller.
+
+- [x] The journal (`core/src/journal.rs`): the last 64 lines, numbered, of up to 78 bytes, each in a slot of its own with a CRC. It sits in RTC fast memory (6 KiB of 8), which a reset leaves alone: after a watchdog reset or a panic, the lines before it are still there. A slot that a reset cut short, or the noise after a power-on, fails its CRC and is dropped alone. The main RAM gives up about 100 bytes.
+- [x] The logger (`firmware/src/sys/journal.rs`) prints each line as before and writes it into the journal; the replies that the controller is sent anyway (`sent`, …) stay out of it.
+- [x] On the control connection, `{"logs":{"after":N}}` sends the lines after `N`, then the new ones as they come. The controller asks again on each connection, so a drop loses nothing that is still kept.
+- [x] `GET /logs`: the lines kept, as JSON lines.
+- [ ] On the boards: lines arrive live; a controller that reconnects with `after` gets only what it missed; after a `reboot` the lines before it come with `earlier`; after a power-on the numbers start over.
+- [ ] Not kept: the message of a panic, which `esp-backtrace` prints to the UART only. Only the cause, `panic`, survives.
+
 ## Later
 
 - [ ] Fill the silence between the repeats of a held key with frames of other channels when they fit entirely in the gap.

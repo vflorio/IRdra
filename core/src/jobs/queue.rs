@@ -11,7 +11,7 @@ use crate::channel::Channel;
 use crate::ir::code::Code;
 use crate::ir::encode::Toggle;
 use crate::ir::signal::{FrameError, Signal};
-use crate::jobs::control::{BadLine, Message, Reply, parse_line};
+use crate::jobs::control::{Answer, BadLine, Message, Reply, parse_line};
 use crate::jobs::key::{Key, RawPool, Source};
 use crate::jobs::ledger::{Entry, Ledger, State};
 use crate::jobs::sched::{Decision, Finished, Keys, LANES, Outcome, Refusal, Refused, Scheduler, Ticket};
@@ -66,23 +66,24 @@ impl Queue {
     }
 
     /// Does what a line of the control connection asks, and writes the line to reply into `out`, of
-    /// [`crate::jobs::control::REPLY_MAX`] bytes; returns its length. The jobs it cancels are passed to
-    /// `ended`.
-    pub fn control(&mut self, line: &[u8], now_us: u64, out: &mut [u8], ended: impl FnMut(Ended)) -> usize {
+    /// [`crate::jobs::control::REPLY_MAX`] bytes. The jobs it cancels are passed to `ended`. A line
+    /// about the journal is handed back, for the firmware, which keeps it.
+    pub fn control(&mut self, line: &[u8], now_us: u64, out: &mut [u8], ended: impl FnMut(Ended)) -> Answer {
         let done = match parse_line(line, &mut self.pool) {
-            Ok(Message::Send(job)) => return self.control_send(job, now_us, out),
-            Ok(Message::Outcome { id }) => return reply_state(&id, self.ledger.state(&id), out),
-            Ok(Message::Ping) => return Reply::Pong {}.render(out),
+            Ok(Message::Send(job)) => return Answer::Reply(self.control_send(job, now_us, out)),
+            Ok(Message::Outcome { id }) => return Answer::Reply(reply_state(&id, self.ledger.state(&id), out)),
+            Ok(Message::Ping) => return Answer::Reply(Reply::Pong {}.render(out)),
+            Ok(Message::Logs { after }) => return Answer::Logs { after },
             Ok(Message::Cancel { channel }) => Channel::try_from(channel).map_err(SendError::Channel),
-            Err(BadLine { id, error }) => return refuse(id.as_deref(), &error, out),
+            Err(BadLine { id, error }) => return Answer::Reply(refuse(id.as_deref(), &error, out)),
         };
-        match done {
+        Answer::Reply(match done {
             Ok(lane) => {
                 let jobs = self.cancel(lane, ended);
                 Reply::Cancel { channel: lane.number(), jobs }.render(out)
             }
             Err(error) => refuse(None, &error, out),
-        }
+        })
     }
 
     fn control_send(&mut self, job: SendJob, now_us: u64, out: &mut [u8]) -> usize {

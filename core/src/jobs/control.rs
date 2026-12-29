@@ -6,9 +6,11 @@
 //! {"cancel":{"channel":3}}
 //! {"outcome":{"id":"a1"}}
 //! {"ping":{}}
+//! {"logs":{"after":1234}}
 //! ```
 //!
-//! [`crate::jobs::queue::Queue::control`] does what a line asks and gives the line to reply;
+//! [`crate::jobs::queue::Queue::control`] does what a line asks and gives the line to reply, but
+//! for `logs`, which it hands back ([`Answer::Logs`]): the journal is the firmware's.
 //! [`crate::jobs::queue::Queue::tell`] gives a line for each job that ended. Here are the lines
 //! themselves: parsed, rendered, and cut out of the bytes received.
 
@@ -27,6 +29,7 @@ use crate::jobs::send::{Ctx, Id, JobSeed, SendError, SendJob, parse_into};
 pub const LINE_MAX: usize = 8 * 1024;
 /// The longest line of the board, its end included, captures aside.
 pub const REPLY_MAX: usize = 512;
+const _: () = assert!(crate::journal::RENDERED_MAX <= REPLY_MAX);
 
 /// What a controller asks.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,6 +39,17 @@ pub(crate) enum Message {
     Cancel { channel: u8 },
     Outcome { id: Id },
     Ping,
+    Logs { after: Option<u32> },
+}
+
+/// What a line of the controller comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Send the first `n` bytes of the output.
+    Reply(usize),
+    /// From now on, send every line of the journal after line `after`, or all of them, as
+    /// [`crate::journal::Line::render`] writes them; reply first with [`logs`].
+    Logs { after: Option<u32> },
 }
 
 #[derive(Deserialize)]
@@ -53,6 +67,12 @@ struct OutcomeBody<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PingBody {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogsBody {
+    after: Option<u32>,
+}
 
 /// Why a line was refused, with the `id` of its job if it was read before the error.
 #[derive(Debug, PartialEq, Eq)]
@@ -80,7 +100,7 @@ impl<'de> Visitor<'de> for MessageSeed<'_, '_> {
     type Value = Message;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an object with one of send, cancel, outcome and ping")
+        f.write_str("an object with one of send, cancel, outcome, ping and logs")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Message, A::Error> {
@@ -96,6 +116,7 @@ impl<'de> Visitor<'de> for MessageSeed<'_, '_> {
                 map.next_value::<PingBody>()?;
                 Message::Ping
             }
+            Some("logs") => Message::Logs { after: map.next_value::<LogsBody>()?.after },
             Some(other) => return Err(ctx.unknown(other, false)),
             None => return Err(serde::de::Error::custom("")),
         };
@@ -159,6 +180,12 @@ pub(crate) enum Reply<'a> {
         jobs: usize,
     },
     Pong {},
+    /// The journal's lines follow, from the one after `after`: `first` is the oldest it keeps,
+    /// `next` the number of the next one to be written.
+    Logs {
+        first: u32,
+        next: u32,
+    },
 }
 
 impl<'a> Reply<'a> {
@@ -192,6 +219,12 @@ pub fn hello(hello: &Hello<'_>, out: &mut [u8]) -> usize {
     let &Hello { name, version, boot } = hello;
     let (channels, receivers) = (Channel::COUNT, board::RECEIVERS);
     Reply::Hello { board: board::NAME, name, version, channels, receivers, boot }.render(out)
+}
+
+/// The reply to `logs`: the journal keeps lines `first` to `next - 1`. When `next` is not above the
+/// `after` the controller asked for, the journal started over, and every line follows.
+pub fn logs(first: u32, next: u32, out: &mut [u8]) -> usize {
+    Reply::Logs { first, next }.render(out)
 }
 
 /// The reply to a line over [`LINE_MAX`], after which the connection is closed.
@@ -271,8 +304,10 @@ mod tests {
     impl Desk {
         fn ask(&mut self, line: &str) -> String {
             let mut out = [0; REPLY_MAX];
-            let n = self.queue.control(line.as_bytes(), self.now_us, &mut out, |_| {});
-            text(&out[..n])
+            match self.queue.control(line.as_bytes(), self.now_us, &mut out, |_| {}) {
+                Answer::Reply(n) => text(&out[..n]),
+                logs => panic!("{line}: {logs:?}"),
+            }
         }
 
         fn told(&mut self) -> Option<String> {
@@ -351,7 +386,8 @@ mod tests {
         let lane = Channel::try_from(2).unwrap();
         desk.queue.accept(http, lane, br#"{"keys":[{"code":"nec1:4:8"}]}"#, 0).unwrap();
         let (mut out, mut ended) = ([0; REPLY_MAX], Vec::new());
-        let n = desk.queue.control(br#"{"cancel":{"channel":2}}"#, 0, &mut out, |job| ended.push(job.ticket));
+        let answer = desk.queue.control(br#"{"cancel":{"channel":2}}"#, 0, &mut out, |job| ended.push(job.ticket));
+        let Answer::Reply(n) = answer else { panic!("{answer:?}") };
         assert_eq!(text(&out[..n]), r#"{"cancel":{"channel":2,"jobs":2}}"#);
         assert!(ended.contains(&http));
         assert_eq!(desk.told().unwrap(), r#"{"cancelled":{"id":"a"}}"#);
@@ -397,6 +433,21 @@ mod tests {
     }
 
     #[test]
+    fn logs_are_handed_back() {
+        let mut desk = Desk::default();
+        let mut out = [0; REPLY_MAX];
+        let mut answer = |line: &str| desk.queue.control(line.as_bytes(), 0, &mut out, |_| {});
+        assert_eq!(answer(r#"{"logs":{}}"#), Answer::Logs { after: None });
+        assert_eq!(answer(r#"{"logs":{"after":null}}"#), Answer::Logs { after: None });
+        assert_eq!(answer(r#"{"logs":{"after":1234}}"#), Answer::Logs { after: Some(1234) });
+        for line in [r#"{"logs":{"after":-1}}"#, r#"{"logs":{"before":3}}"#, r#"{"logs":3}"#] {
+            assert!(desk.ask(line).starts_with(r#"{"refused":{"id":null,"error":"malformed request"#), "{line}");
+        }
+        let n = logs(4, 68, &mut out);
+        assert_eq!(text(&out[..n]), r#"{"logs":{"first":4,"next":68}}"#);
+    }
+
+    #[test]
     fn the_longest_replies_fit() {
         let mut out = [0; REPLY_MAX];
         // A control character takes six bytes.
@@ -408,6 +459,7 @@ mod tests {
         let n = hello(&Hello { name: &name, version, boot: u32::MAX }, &mut out);
         assert!(text(&out[..n]).starts_with(r#"{"hello":{"board":""#));
         assert!(line_too_long(&mut out) > 0);
+        assert!(logs(u32::MAX, u32::MAX, &mut out) > 0);
         let n = capture_start(u32::MAX, &mut out);
         assert_eq!(&out[..n], br#"{"capture":{"seq":4294967295,"press":"#);
     }

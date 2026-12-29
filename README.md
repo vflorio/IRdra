@@ -66,6 +66,7 @@ core/       irdra-core: no_std, no hardware, tested on the host with `cargo test
   board         the board built for: its name, its channels, whether it has receivers
   channel       the IR outputs of the board
   watch         which tasks are alive, and which is late
+  journal       the last lines of the log, numbered, kept whole through resets, as JSON lines
   ir/         infrared: signals, codes, and the protocols between them
     code          IR code notation: parse and format `protocol:device[.subdevice]:function`
     signal        Signal model: carrier, intro frame, repeat frame, minimum repeats
@@ -115,6 +116,7 @@ firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol know
     watchdog      reboots the board when a task or the whole firmware hangs
     reset         restarts the board and remembers why
     counters      what happened since boot, for /status
+    journal       the logger: serial console, and the journal in RTC memory for the controller
 tools/      host scripts, Python standard library only
   irdra       client of the HTTP API, for the other tools
   control     client of the control connection, for the other tools
@@ -234,6 +236,7 @@ JSON over HTTP/1.1, no authentication: the board belongs on a trusted network.
 | `POST /learn?timeoutMs=10000` | reply with the next key press seen by the receivers |
 | `GET /events` | server-sent events: one `capture` event per key press, for learning sessions |
 | `GET /status` | board, firmware version, uptime, cause of the last reset, link, jobs on each channel, counters |
+| `GET /logs` | the last lines of the board's log, one JSON object a line, as the [control connection](#control-connection) sends them |
 
 A send request:
 
@@ -312,6 +315,7 @@ Both sides send JSON objects, one per line. The board speaks first:
 | `{"outcome":{"id":"a1"}}` | how it ended, as above; `accepted` if it has not yet; `{"unknown":{"id":"a1"}}` if the board does not remember it |
 | `{"ping":{}}` | `{"pong":{}}` |
 | | `{"capture":{"seq":12,"press":{…}}}` for every key press, as `/events` sends it |
+| `{"logs":{"after":1234}}` | `{"logs":{"first":1200,"next":1240}}`, then every line of the log after 1234, and the new ones as they come |
 
 - `keys` and `keyDelayMs` are those of a send request. `id` and `channel` are required; the `id` is up to 32 plain characters, never used before. Put it first, so that a refusal can name it.
 - **A job is never sent twice.** A `send` with an `id` the board remembers transmits nothing, and is answered with how that job stands. After a drop, connect again and repeat every `send` without an outcome.
@@ -320,6 +324,19 @@ Both sides send JSON objects, one per line. The board speaks first:
 - Jobs accepted go on when the connection drops, and are told on the next one if they ended meanwhile. An outcome may have been lost with the connection, and one may be told twice.
 - One controller at a time: a new connection takes the place of the old one. Just after a drop it may be refused, for some tens of milliseconds: try again. Send a `ping` every 5 s; after 15 s of silence the board closes the connection.
 - A line is at most 8 KiB; a longer one closes the connection.
+
+The board's log, the lines that its serial console shows, can follow on the same connection. The board keeps the last 64 in RTC memory, which a reset leaves alone but a power-on clears, so after a `watchdog`, `stuckTask` or `panic` reset the lines before it are still there:
+
+```json
+{"log":{"seq":1235,"ms":5021,"level":"warn","text":"address lost"}}
+{"log":{"seq":1236,"ms":81240,"level":"info","text":"controller connected","earlier":true}}
+```
+
+- Nothing comes until the controller asks with `logs`, then lines come for as long as the connection lasts. Ask again on every connection, with the `seq` of the last line received, or without `after` for every line kept.
+- `seq` numbers the lines, through resets. A gap means the lines between were overwritten before they could be sent: more than 64 while the controller was away. `first` and `next` in the reply say which lines the board still has.
+- After a power-on the numbers start from 1 again: a `next` not above the `after` asked for says so, and every line kept follows.
+- `ms` counts from the boot the line was written in. `earlier: true` marks the lines of an earlier boot.
+- `level` is `error`, `warn`, `info`, `debug` or `trace`, from `info` up unless the firmware was built with another `ESP_LOG`. A `text` is at most 78 bytes, cut with `…`; control characters become spaces. The replies the controller is sent anyway, such as `sent`, stay out of the log.
 
 `tools/control.py` is a client in Python.
 
@@ -340,6 +357,7 @@ Initial sizes, to be tuned once memory use is measured:
 | control connections | 1: a new one takes the place of the old |
 | jobs of the control connection remembered by `id` | 96, those still queued included |
 | `/events` subscribers | 2 (each holds a connection while it stays) |
+| lines of the log kept | 64, of up to 78 bytes, in RTC memory |
 | longest mark in a raw frame | 20 ms, to keep the LEDs out of continuous drive |
 
 ### Testing
@@ -367,6 +385,8 @@ curl -X POST http://<board address>/channels/0/send -d '{"id":"power","keys":[{"
 # {"id":"power","ok":true,"waitMs":1,"durationMs":67}
 
 curl -N http://<board address>/events   # one event per key press, Ctrl+C to quit
+
+curl http://<board address>/logs        # the last lines of the log
 ```
 curl /status
 

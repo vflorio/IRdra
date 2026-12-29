@@ -297,13 +297,14 @@ pub fn is_error(response: &[u8]) -> bool {
     response.get("HTTP/1.1 ".len()).is_some_and(|&class| class >= b'4')
 }
 
-/// Writes the head of a stream of server-sent events, which has no length: it lasts until either
-/// side closes the connection. Returns the number of bytes written.
-pub fn render_event_stream_head(out: &mut [u8]) -> Result<usize, HttpError> {
+/// Writes the head of a `200` reply of `content_type` without a length: it lasts until either side
+/// closes the connection, as a stream of server-sent events does. Returns the number of bytes
+/// written.
+pub fn render_stream_head(content_type: &str, out: &mut [u8]) -> Result<usize, HttpError> {
     let mut w = SliceWriter::new(out);
     write!(
         w,
-        "HTTP/1.1 {} {}\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {content_type}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         Status::Ok.code(),
         Status::Ok.reason()
     )

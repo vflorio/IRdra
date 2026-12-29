@@ -79,7 +79,7 @@ use irdra::net::settings::Store;
 #[cfg(feature = "wifi")]
 use irdra::net::wifi;
 use irdra::net::{BoardDriver, ipv4_config, mdns};
-use irdra::sys::{reset, watchdog};
+use irdra::sys::{journal, reset, watchdog};
 use irdra_core::api::status::ResetReason;
 use irdra_core::board;
 #[cfg(not(feature = "mini"))]
@@ -177,14 +177,15 @@ static GROUPER: ConstStaticCell<Grouper> = ConstStaticCell::new(Grouper::new());
 
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
-    esp_println::logger::init_logger_from_env();
+    let kept = journal::init();
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
-    boot(spawner, p);
+    boot(spawner, p, kept);
     core::future::pending().await
 }
 
-/// Starts the scheduler, sets up the hardware and spawns every task.
-fn boot(spawner: Spawner, p: Peripherals) {
+/// Starts the scheduler, sets up the hardware and spawns every task. `kept` lines of the journal
+/// came through the reset.
+fn boot(spawner: Spawner, p: Peripherals, kept: usize) {
     // First of all, so that a boot that hangs is started over.
     let mut rwdt = Rtc::new(p.RTC_TIMER).rwdt;
     watchdog::start(&mut rwdt);
@@ -198,7 +199,7 @@ fn boot(spawner: Spawner, p: Peripherals) {
     let store = STORE.init(Store::open(p.FLASH));
     let settings = &*SETTINGS.init(store.saved().clone());
     let identity = &*IDENTITY.init(Identity::from_mac(mac()).named(settings.hostname.clone()));
-    log_banner(identity, last_reset);
+    log_banner(identity, last_reset, kept);
 
     let out = OutputConfig::default();
     #[cfg(not(feature = "mini"))]
@@ -284,9 +285,9 @@ fn boot(spawner: Spawner, p: Peripherals) {
     }
 }
 
-fn log_banner(identity: &Identity, last_reset: ResetReason) {
+fn log_banner(identity: &Identity, last_reset: ResetReason, kept: usize) {
     info!("IRdra {VERSION} ({}), {} ({})", board::NAME, identity.hostname, identity.mac);
-    info!("last reset: {}", last_reset.name());
+    info!("last reset: {}, {kept} lines of the journal kept", last_reset.name());
 }
 
 /// The MAC of the board's network interface, derived from the chip's factory base MAC.

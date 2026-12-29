@@ -4,6 +4,9 @@
 //!
 //! The board serves one controller at a time, and the last to connect wins: after a radio drop the
 //! old connection may look alive for long. So there are two sockets, one serving and one listening.
+//!
+//! Once the controller asks for them, the lines of the journal follow as they are written, from the
+//! last one it saw: see `crate::sys::journal`.
 
 use embassy_futures::select::{Either, Either4, select, select4};
 use embassy_net::Stack;
@@ -13,11 +16,14 @@ use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use irdra_core::board;
-use irdra_core::jobs::control::{CAPTURE_END, Hello, LINE_MAX, Lines, REPLY_MAX, capture_start, hello, line_too_long};
+use irdra_core::jobs::control::{
+    Answer, CAPTURE_END, Hello, LINE_MAX, Lines, REPLY_MAX, capture_start, hello, line_too_long, logs,
+};
 use log::{info, warn};
 
 use crate::ir::arbiter;
 use crate::ir::learn::{self, LEARNED};
+use crate::sys::journal::{self, SERIAL_ONLY};
 
 pub const CONTROL_PORT: u16 = 4747;
 
@@ -114,6 +120,8 @@ async fn serve(
     let mut line = line.lock().await;
     let mut lines = Lines::new(&mut **line);
     let mut seen = learn::latest().await;
+    // The last line of the journal sent, once the controller has asked for them.
+    let mut journal_sent: Option<Option<u32>> = None;
     let len = hello(greeting, reply);
     write(socket, &reply[..len]).await?;
     let mut heard = Instant::now();
@@ -122,13 +130,20 @@ async fn serve(
             log_told(&reply[..len]);
             write(socket, &reply[..len]).await?;
         }
+        if let Some(sent) = &mut journal_sent {
+            while let Some((seq, len)) = journal::after(*sent).map(|line| (line.seq, line.render(reply))) {
+                write(socket, &reply[..len]).await?;
+                *sent = Some(seq);
+            }
+        }
         let space = lines.space();
         if space.is_empty() {
             let len = line_too_long(reply);
             write(socket, &reply[..len]).await?;
             return Err(End::LineTooLong);
         }
-        match select4(socket.read(space), arbiter::told(), pressed(seen), Timer::at(heard + SILENCE_MAX)).await {
+        let news = select(arbiter::told(), journal::logged());
+        match select4(socket.read(space), news, pressed(seen), Timer::at(heard + SILENCE_MAX)).await {
             Either4::First(received) => {
                 let received = received?;
                 if received == 0 {
@@ -137,12 +152,19 @@ async fn serve(
                 heard = Instant::now();
                 lines.received(received);
                 while let Some(line) = lines.next_line() {
-                    let len = arbiter::control(line, reply).await;
+                    let len = match arbiter::control(line, reply).await {
+                        Answer::Reply(len) => len,
+                        Answer::Logs { after } => {
+                            journal_sent = Some(journal::resume(after));
+                            let (first, next) = journal::bounds();
+                            logs(first, next, reply)
+                        }
+                    };
                     write(socket, &reply[..len]).await?;
                 }
             }
-            // Told at the top of the loop.
-            Either4::Second(()) => {}
+            // Told, and sent, at the top of the loop.
+            Either4::Second(_) => {}
             Either4::Third(seq) => {
                 write_capture(socket, seq, reply).await?;
                 seen = seq;
@@ -209,6 +231,7 @@ fn log_ended(end: &End) {
     info!("controller connection ended: {end:?}");
 }
 
+/// On the serial console only: the controller has the line already.
 fn log_told(line: &[u8]) {
-    info!("{}", core::str::from_utf8(line).unwrap_or_default().trim_end());
+    info!(target: SERIAL_ONLY, "{}", core::str::from_utf8(line).unwrap_or_default().trim_end());
 }
