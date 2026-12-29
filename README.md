@@ -63,46 +63,58 @@ The PHY must be powered **after** the RMII clock is running: its nRST is only pu
 
 ```
 core/       irdra-core: no_std, no hardware, tested on the host with `cargo test`
+  board         the board built for: its name, its channels, whether it has receivers
+  channel       the IR outputs of the board
+  watch         which tasks are alive, and which is late
+  ir/         infrared: signals, codes, and the protocols between them
+    code          IR code notation: parse and format `protocol:device[.subdevice]:function`
+    signal        Signal model: carrier, intro frame, repeat frame, minimum repeats
+    encode        one encoder per protocol: Code → Signal
+    decode        one decoder per protocol: captured frames → Code
+    capture       frame splitting, repeat detection, carrier estimate
+    loopback      the bench loopback check: what to send, and how what comes back may differ
+  jobs/       the work of the channels: from a request to keys, to the next one sent
+    key           queued keys, and the pool holding the frames of raw keys
+    list          lists that share one fixed pool of entries: the jobs of a lane, the keys of a job
+    sched         scheduling policy: lanes, arbitration, toggle state (pure, time passed in)
+    send          the send request, parsed straight into keys and pool frames
+    control       the lines of the control connection: parsed, rendered, cut out of the bytes received
+    ledger        how the last jobs of the control connection ended, by id
+    queue         the scheduler and the pool together: from a request to a job, to its outcome
   net         board identity (MAC, hostname), link and IPv4 state
-  wifi        the Wi-Fi network to join, and when to try again
-  settings    the network settings: which make sense, and how they are stored in flash
-  mdns        the answers to mDNS queries: the board's name, its address, its service
-  watch       which tasks are alive, and which is late
-  board       the board built for: its name, its channels, whether it has receivers
-  status      what /status reports: counters, the cause of the last reset
-  http        HTTP/1.1 request parsing and response rendering
-  console     line editing and command parsing for the bench console
-  code        IR code notation: parse and format `protocol:device[.subdevice]:function`
-  signal      Signal model: carrier, intro frame, repeat frame, minimum repeats
-  encode      one encoder per protocol: Code → Signal
-  decode      one decoder per protocol: captured frames → Code
-  capture     frame splitting, repeat detection, carrier estimate
-  sched       scheduling policy: lanes, arbitration, toggle state (pure, time passed in)
-  history     the last key presses as JSON, for the readers of /learn and /events
-  loopback    the bench loopback check: what to send, and how what comes back may differ
-  control     the lines of the control connection: parsed, rendered, cut out of the bytes received
-  ledger      how the last jobs of the control connection ended, by id
-  list        lists that share one fixed pool of entries: the jobs of a lane, the keys of a job
-  key         queued keys, and the pool holding the frames of raw keys
-  send        the send request, parsed straight into keys and pool frames
-  queue       the scheduler and the pool together: from a request to a job, to its outcome
+  net/
+    wifi          the Wi-Fi network to join, and when to try again
+    settings      the network settings: which make sense, and how they are stored in flash
+    mdns          the answers to mDNS queries: the board's name, its address, its service
   api         routes, JSON request and response types (serde-json-core), `serve`: request bytes → reply
+  api/
+    http          HTTP/1.1 request parsing and response rendering
+    history       the last key presses as JSON, for the readers of /learn and /events
+    status        what /status reports: counters, the cause of the last reset
+    console       line editing and command parsing for the bench console
 firmware/   the ESP32 binary: hardware drivers and async tasks, no protocol knowledge
-  arbiter     the task that owns the transmitter: queued jobs in, outcomes back to who waits
-  control     the control connection: lines in, replies, outcomes and captures out
-  mux         CD74HC4067 select lines (full board)
-  direct      one GPIO per channel, through the GPIO matrix (mini)
-  tx          RMT transmitter: frames out, carrier, timing between frames
-  rx          RMT receiver + PCNT: frames in, carrier count
-  phy         LAN8710A power sequencing and paced link polling
-  wifi        the radio and its heap, and the task that keeps the board on its network
+  bin/main      the boot: the hardware set up, the static memory, every task spawned
+  ir/         the transmitter, the receivers, and the arbiter between them and the queue
+    arbiter       the task that owns the transmitter: queued jobs in, outcomes back to who waits
+    tx            RMT transmitter: frames out, carrier, timing between frames
+    mux           CD74HC4067 select lines (full board)
+    direct        one GPIO per channel, through the GPIO matrix (mini)
+    rx            RMT receiver + PCNT: frames in, carrier count
+    learn         bursts into key presses, decoded and kept for /learn, /events and the console
   net         the Ethernet or Wi-Fi driver as the network stack sees it
-  mdns        the mDNS responder: queries in, answers out
-  settings    the network settings in flash
-  watchdog    reboots the board when a task or the whole firmware hangs
-  reset       restarts the board and remembers why
-  counters    what happened since boot, for /status
-  console     serial bench console
+  net/
+    phy           LAN8710A power sequencing and paced link polling
+    wifi          the radio and its heap, and the task that keeps the board on its network
+    mdns          the mDNS responder: queries in, answers out
+    settings      the network settings in flash
+  api/        how hosts and people talk to the board
+    http          the HTTP workers: request bytes into `serve`, replies, jobs and captures out
+    control       the control connection: lines in, replies, outcomes and captures out
+    console       serial bench console
+  sys/        the board itself
+    watchdog      reboots the board when a task or the whole firmware hangs
+    reset         restarts the board and remembers why
+    counters      what happened since boot, for /status
 tools/      host scripts, Python standard library only
   irdra       client of the HTTP API, for the other tools
   control     client of the control connection, for the other tools
