@@ -100,7 +100,7 @@ Status: done, 62 tests in `core/` pass.
 
 ## Phase 3 — Transmitting one key
 
-- [x] `tx`: RMT TX channel on GPIO4, 4 memory blocks (512 durations), 1 µs ticks, idle level low, carrier modulation on with high and low counts computed from `carrier_hz`, duty and the RMT source clock.
+- [x] `tx`: RMT TX channel on GPIO4 (GPIO33 since the second perfboard), 4 memory blocks (512 durations), 1 µs ticks, idle level low, carrier modulation on with high and low counts computed from `carrier_hz`, duty and the RMT source clock.
   - How: one frame per RMT transmission (`await` its completion), the trailing gap waited on with an embassy `Timer`. Frames over 512 durations are already refused by validation, so no refill or wrap mode is needed.
   - Done (`firmware/src/ir/tx.rs`). On the ESP32 the RMT runs from its 80 MHz source clock, divided by 80 per channel for the 1 µs ticks; the carrier is counted in source clock cycles (`signal::carrier_cycles`: 38.4 kHz is 2083 cycles, 687 high). `Frame::pulse_pairs` gives the RMT entries, the last with a zero space, which ends the transmission after the last mark; a test checks that every encoded frame stays within the RMT's 15-bit durations.
   - The `Transmitter` owns RMT channel 0 and the mux, so the mux only switches while SIG is low. It waits for the end of the previous frame's gap before each frame, so a key never starts inside the gap of the one before, whichever channel it was on.
@@ -109,7 +109,7 @@ Status: done, 62 tests in `core/` pass.
 - [~] Check the timing: carrier frequency and duty for 36, 38, 40 and 56 kHz; NEC lead-in 9 ms / 4.5 ms; total NEC frame period 108 ms with dittos; Sony three frames at 45 ms.
   - No oscilloscope needed. In this phase: a phone camera shows the IR LED flashing (most front cameras do not filter IR), and the TV tells whether the key works.
   - The precise check comes with phase 4: the board's own receivers measure what it sends (the TSOP at 1 µs, the TSMP98000 counting carrier cycles), so the bench loopback of phase 5 is the timing check.
-  - Optional, about 10 €: a USB logic analyser (8 channels, 24 MHz, `fx2lafw` firmware, PulseView) on SIG (GPIO4) shows the carrier and every frame exactly, and is worth having for phase 6.
+  - Optional, about 10 €: a USB logic analyser (8 channels, 24 MHz, `fx2lafw` firmware, PulseView) on SIG (GPIO33) shows the carrier and every frame exactly, and is worth having for phase 6.
   - So far: the IR LED flashes on a phone camera, and a TV turns on and off with its NEC power key (38.4 kHz) from channel 0, by console and by HTTP. Codes published by the same maker for its models of another region did not work: device codes can differ by region, so a remote's codes are best learned from the remote itself (phase 4).
   - Checked by the loopback of phase 5: carriers from 36 to 40 kHz (measured 0 to 3 % low, the receiver's error included), the lead-ins within 250 µs, the NEC period of 108 ms and the Sony one of 45 ms within 1 ms. Left: the duty cycle and the carriers of 56 and 58 kHz, which need a logic analyser or an oscilloscope.
 - [x] `POST /channels/{n}/send` with no queue yet (busy → `503`), and the console command `send <channel> <code> [holdMs]`.
@@ -252,15 +252,17 @@ It runs the same firmware, built with the feature `mini`.
 
 - [x] `core/src/board.rs`: name, number of channels, receivers or not. Everything sized by the channels follows (`Channel::COUNT`, `LANES`); without receivers `/learn` and `/events` answer `404`, and `learn` and `loopback` are refused on the console.
 - [x] Outputs of the mini (`firmware/src/ir/direct.rs`): the GPIO matrix moves the output of RMT channel 0 from pin to pin, while it is low; the other pins are held low. CH0–CH7 are GPIO 23, 22, 21, 19, 18, 17, 16, 4.
-- [x] A network driver whose link never comes up (`firmware/src/offline.rs`) stands in for Wi-Fi, so that the stack, the HTTP server and the console are the same code on both boards. Until phase 9 the mini is driven from the console only.
+- [x] A network driver whose link never comes up (`firmware/src/offline.rs`, removed in phase 9) stands in for Wi-Fi, so that the stack, the HTTP server and the console are the same code on both boards. Until phase 9 the mini is driven from the console only.
 - [x] `"board"` in `/status` and in the boot log; `./flash.sh -B mini`; `check.sh` tests, builds and lints both.
 - [ ] On the mini: the boot log says `(mini)`; `./console.sh -d 2 $(seq 0 7)` and a `send` on each channel light only that channel's LED; none lights at power-on or on reset.
+  - So far, with a red LED beside the IR one on CH0 only: off at power-on, and off for keys sent on CH1–CH7.
 - [ ] Codes sent by the mini, seen by the receivers of a full board: `tools/loopback.py` takes the board that sends and the board that listens as two addresses. `tools/load.py` takes the number of channels from `/status`.
+  - So far, from the mini's CH0 to the full board, over Wi-Fi: `nec1`, `rc6` and `sony12` decode with their repeats, and their carrier is measured within 1 % (2 to 4 % low with a 10 kΩ resistor in series with the LED, the TSMP98000 then seeing it only from a few centimetres).
 
 RAM of the mini before Wi-Fi: 92 KiB of statics and 100 KiB of stack in the main DRAM, against 163 and 29 on the full board. With it (phase 9), 60 KiB of stack are left. 13 KiB more are the learner's history, which it never uses: leave it out if they are needed.
 
 Exit check: every protocol sent on every channel of the mini decodes on the full board.
-Status: built, not yet run on a board.
+Status: the mini runs, over Wi-Fi since phase 9, and its codes decode on the full board; left: the LED of every channel, and `tools/loopback.py` across two boards.
 
 ## Phase 9 — Wi-Fi
 
@@ -284,7 +286,7 @@ The biggest unknown is RAM, so a spike comes first, on whichever board is at han
 - [x] DHCP after a reconnection: `discover_timeout` down from 10 s to 2. The address comes 4 s after joining, instead of 12.
 - [x] Reconnection: forever, after 1, 2, 4, 8, then 10 s, without a reboot (`core/src/net/wifi.rs`). Power saving off, or replies wait for the next beacon.
   - Checked by making the driver leave the network: joined again after 1 s, with an address at once if it is fixed, after 5 s with DHCP. With a network that does not exist, the console and the rest go on.
-  - [ ] Checked with the access point itself off and on.
+  - [x] Checked with the access point itself off and on: with the router's Wi-Fi turned off and on, both boards answered again 34 s after they stopped (the time off included), without a reboot, with `linkDrops` at 1, and HTTP, mDNS and the control connection all back. Both were on DHCP.
 - [x] Link state in `/status` for Wi-Fi: `ssid`, `signalDbm`, `linkDrops`. The network task checks in with the watchdog each time it looks at the link, once a second at least, whatever the driver.
 - [x] A fixed address: `net static` works as on Ethernet. Clients use the address; the `.local` name stays, for finding a board.
 - [~] IR timing with the radio busy. How late the 92 repeats of a key held 10 s start, by the board's own clock, with 12 clients asking for `/status` and sending raw keys back to back as the load:
